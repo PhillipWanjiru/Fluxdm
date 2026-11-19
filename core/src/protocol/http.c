@@ -100,6 +100,48 @@ static void lower_host(char *host) {
     for (; *host; host++) *host = (char)tolower((unsigned char)*host);
 }
 
+/* Remove the "." and ".." segments of the path part of `path` in place (RFC 3986 section 5.2.4); the query is
+ * kept as it is. `path` starts with '/'. The result is never longer than the input, so it always fits. A ".."
+ * cannot climb above the root, and only the literal dots are segments: "%2e%2e" is a name, as it is to curl.
+ * Empty segments ("//") stay, because servers tell "/a//b" from "/a/b". */
+static void remove_dot_segments(char *path) {
+    char  query[FLUX_MAX_URL];
+    char *q = strchr(path, '?');
+    query[0] = '\0';
+    if (q) { snprintf(query, sizeof(query), "%s", q); *q = '\0'; }
+
+    char   out[FLUX_MAX_URL];
+    size_t o = 0;
+    const char *p = path;
+    while (*p) {
+        const char *seg  = p + 1;                         /* p points at '/' */
+        const char *end  = strchr(seg, '/');
+        size_t      slen = end ? (size_t)(end - seg) : strlen(seg);
+
+        if (slen == 1 && seg[0] == '.') {
+            if (!end) out[o++] = '/';
+        } else if (slen == 2 && seg[0] == '.' && seg[1] == '.') {
+            while (o > 0 && out[o - 1] != '/') o--;
+            if (o > 0) o--;
+            if (!end) out[o++] = '/';
+        } else {
+            out[o++] = '/';
+            memcpy(out + o, seg, slen);
+            o += slen;
+        }
+        p = end ? end : seg + slen;
+    }
+    if (o == 0) out[o++] = '/';
+    out[o] = '\0';
+
+    size_t olen = strlen(out);
+    size_t qlen = strlen(query);
+    if (olen + qlen >= FLUX_MAX_URL) qlen = FLUX_MAX_URL - 1 - olen;
+    memcpy(path, out, olen);
+    memcpy(path + olen, query, qlen);
+    path[olen + qlen] = '\0';
+}
+
 int http_url_parse(const char *url_in, http_url_t *out) {
     memset(out, 0, sizeof(*out));
     if (!url_in) return url_err("URL is empty", url_in);
@@ -193,6 +235,7 @@ int http_url_parse(const char *url_in, http_url_t *out) {
     if (append_encoded(out->path, sizeof(out->path), &pos, rest, strlen(rest)) < 0)
         return url_err("URL path too long", url);
     out->path[pos] = '\0';
+    remove_dot_segments(out->path);             /* so a redirect target that arrives whole is cleaned like a merged one */
     return 0;
 }
 
@@ -207,45 +250,6 @@ int http_host_header(const http_url_t *u, char *out, size_t cap) {
     if (u->port == def) n = snprintf(out, cap, v6 ? "[%s]" : "%s", u->host);
     else                n = snprintf(out, cap, v6 ? "[%s]:%u" : "%s:%u", u->host, u->port);
     return (n < 0 || (size_t)n >= cap) ? -1 : n;
-}
-
-/* Collapse "." and ".." segments in the path part of `path` (query kept). */
-static void remove_dot_segments(char *path) {
-    char  query[FLUX_MAX_URL];
-    char *q = strchr(path, '?');
-    query[0] = '\0';
-    if (q) { snprintf(query, sizeof(query), "%s", q); *q = '\0'; }
-
-    char   out[FLUX_MAX_URL];
-    size_t o = 0;
-    const char *p = path;
-    while (*p) {
-        const char *seg  = p + 1;                         /* p points at '/' */
-        const char *end  = strchr(seg, '/');
-        size_t      slen = end ? (size_t)(end - seg) : strlen(seg);
-
-        if (slen == 1 && seg[0] == '.') {
-            if (!end) out[o++] = '/';
-        } else if (slen == 2 && seg[0] == '.' && seg[1] == '.') {
-            while (o > 0 && out[o - 1] != '/') o--;
-            if (o > 0) o--;
-            if (!end) out[o++] = '/';
-        } else {
-            out[o++] = '/';
-            memcpy(out + o, seg, slen);
-            o += slen;
-        }
-        p = end ? end : seg + slen;
-    }
-    if (o == 0) out[o++] = '/';
-    out[o] = '\0';
-
-    size_t olen = strlen(out);
-    size_t qlen = strlen(query);
-    if (olen + qlen >= FLUX_MAX_URL) qlen = FLUX_MAX_URL - 1 - olen;
-    memcpy(path, out, olen);
-    memcpy(path + olen, query, qlen);
-    path[olen + qlen] = '\0';
 }
 
 /* Parse an absolute redirect target. The credentials of `base` are carried

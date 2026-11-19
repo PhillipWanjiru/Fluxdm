@@ -110,6 +110,11 @@ contain incompatible changes; they are listed under **Changed** or **Removed** a
   `native_bridge.js` is gone. New: `tests/run_extension_tests.sh` (13 Node tests with a stand-in for the browser's
   API, 17 Python tests over real pipes) and an `extension` job in CI. The old script fails all 5 tests that can
   run against it, and the old host 13 of the 17.
+- **Redirect targets are cleaned whole.** A redirect to an absolute address was followed as the server wrote it,
+  dot segments included (`/a/./b/../c.bin`), so what the next server received depended on whether it resolved them;
+  only a relative target was cleaned. The core now removes the dot segments of every address it parses, the one
+  you give included. Redirects from `https` to `http` are still followed, as [SECURITY.md](SECURITY.md) says, and
+  credentials still go only to the same origin. Twelve unit checks and one behaviour check fail on the old core.
 
 ### Security
 

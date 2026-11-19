@@ -90,6 +90,27 @@ static void test_url_parse(void) {
     EXPECT_EQ(http_url_parse("http://h?x=1", &u), 0);
     EXPECT_STR(u.path, "/?x=1");
 
+    /* Dot segments are removed from an address however it arrived (RFC 3986 section 5.2.4), so the request line
+     * does not depend on what the server makes of them. The query is left alone, and so are encoded dots. */
+    EXPECT_EQ(http_url_parse("http://h/a/./b/../c.bin", &u), 0);
+    EXPECT_STR(u.path, "/a/c.bin");
+    EXPECT_EQ(http_url_parse("http://h/../../x", &u), 0);
+    EXPECT_STR(u.path, "/x");                          /* cannot climb above the root */
+    EXPECT_EQ(http_url_parse("http://h/a/b/..", &u), 0);
+    EXPECT_STR(u.path, "/a/");
+    EXPECT_EQ(http_url_parse("http://h/a/b/.", &u), 0);
+    EXPECT_STR(u.path, "/a/b/");
+    EXPECT_EQ(http_url_parse("http://h/a/../b?next=../c/./d", &u), 0);
+    EXPECT_STR(u.path, "/b?next=../c/./d");
+    EXPECT_EQ(http_url_parse("http://h/a/%2e%2e/b", &u), 0);
+    EXPECT_STR(u.path, "/a/%2e%2e/b");                 /* an encoded dot is a name, not a dot segment */
+    EXPECT_EQ(http_url_parse("http://h/a//b/./c", &u), 0);
+    EXPECT_STR(u.path, "/a//b/c");                     /* empty segments are kept: servers tell them apart */
+    EXPECT_EQ(http_url_parse("http://h/dir/file.tar.gz", &u), 0);
+    EXPECT_STR(u.path, "/dir/file.tar.gz");            /* dots inside a name are not segments */
+    EXPECT_EQ(http_url_parse("http://h/.hidden/..cache/x", &u), 0);
+    EXPECT_STR(u.path, "/.hidden/..cache/x");
+
     EXPECT_EQ(http_url_parse("http://user:p%40ss@h:81/f", &u), 0);
     EXPECT_STR(u.host, "h");
     EXPECT_EQ(u.port, 81);
@@ -163,6 +184,23 @@ static void test_url_resolve(void) {
     EXPECT_EQ(u.port, 443);
     EXPECT_EQ(http_url_resolve(&base, "ftp://nope/x", &u), -1);
     EXPECT_EQ(http_url_resolve(&base, "", &u), -1);
+
+    /* A target that arrives whole is cleaned like one that is merged: its dot segments go, in all three forms
+     * of an absolute target (full, scheme-relative, and with another scheme). */
+    EXPECT_EQ(http_url_resolve(&base, "http://other.example/a/./b/../c.bin?x=../y", &u), 0);
+    EXPECT_STR(u.host, "other.example");
+    EXPECT_STR(u.path, "/a/c.bin?x=../y");
+    EXPECT_EQ(http_url_resolve(&base, "https://other.example/../../up", &u), 0);
+    EXPECT_STR(u.path, "/up");
+    EXPECT_EQ(http_url_resolve(&base, "//cdn.example.com/x/y/../z", &u), 0);
+    EXPECT_STR(u.path, "/x/z");
+    EXPECT_EQ(http_url_resolve(&base, "http://other.example/dir/..", &u), 0);
+    EXPECT_STR(u.path, "/");
+    EXPECT_EQ(http_url_resolve(&base, "http://other.example/dir/.", &u), 0);
+    EXPECT_STR(u.path, "/dir/");
+    EXPECT_EQ(http_url_resolve(&base, "http://host:8080/a/../b", &u), 0);
+    EXPECT_STR(u.path, "/b");
+    EXPECT(strncmp(u.userinfo, "u:p", 3) == 0);        /* still the same origin, still the same credentials */
 }
 
 static void test_host_header(void) {

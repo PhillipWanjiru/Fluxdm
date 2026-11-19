@@ -276,7 +276,9 @@ def test_url_forms():
 
     mkfile("a/b/c/deep.bin", 300 * 1024)
     dl, res, dest = fetch(c, site, "/a/b/c/../c/deep.bin", segments=2)
-    expect(completed(res) or (res and res[0] == "error"), "dot-segments in the path are handled without a crash", res)
+    verify("dot segments in the address are removed before the request goes out", c, dl, res, dest, "a/b/c/deep.bin")
+    raw = [r[1] for r in site.requests() if "/./" in r[1] or "/../" in r[1] or r[1].endswith("/..")]
+    expect(not raw, "...the server never saw one", raw)
     c.close()
     site.stop()
 
@@ -296,6 +298,17 @@ def test_redirects():
     site.set("/seven", redirect=(307, "/redir.bin"))
     dl, res, dest = fetch(c, site, "/seven", segments=4)
     verify("307", c, dl, res, dest, "redir.bin")
+
+    # An absolute target is cleaned like a relative one: nobody should have to rely on the next server to resolve it.
+    mkfile("d1/dots.bin", 700 * 1024)
+    site.set("/to-dots", redirect=(302, f"http://127.0.0.1:{site.port}/d1/./d2/../dots.bin"))
+    site.set("/to-dots-scheme-relative", redirect=(301, f"//127.0.0.1:{site.port}/d1/d2/../../d1/dots.bin"))
+    n0 = site.log_len()
+    for path in ("/to-dots", "/to-dots-scheme-relative"):
+        dl, res, dest = fetch(c, site, path, segments=3)
+        verify(f"{path}: an absolute target with dot segments reaches the file", c, dl, res, dest, "d1/dots.bin")
+    seen = {r[1] for r in site.requests() [n0:]}
+    expect(not [p for p in seen if "/./" in p or "/../" in p], "...and the server never saw a dot segment", sorted(seen))
 
     site.set("/loop", redirect=(302, "/loop"))
     dl, res, dest = fetch(c, site, "/loop", segments=2, timeout=60)
