@@ -320,6 +320,45 @@ static void test_parse_head(void) {
     EXPECT_EQ(r.content_range_total, 1234);
     EXPECT(parse(&r, "HTTP/1.1 206 P\r\nContent-Range: bytes 0-0/*\r\n\r\n") > 0);
     EXPECT_EQ(r.content_range_total, 0);
+    EXPECT_EQ(r.content_range_total_known, 0);        /* "*" says the length is not known: not that it is 0 */
+
+    /* A Content-Range is invalid when its last byte is not before the complete length (RFC 9110 section 14.4):
+     * "bytes 0-99/50" cannot be true. Such a value, and a malformed one, is not believed: the head still
+     * parses, and the response claims no range at all, so that whoever asked for one sees a server that did
+     * not answer it. */
+    EXPECT(parse(&r, "HTTP/1.1 206 P\r\nContent-Range: bytes 0-99/50\r\n\r\n") > 0);
+    EXPECT_EQ(r.has_content_range, 0);
+    EXPECT_EQ(r.content_range_bad, 1);
+    EXPECT(parse(&r, "HTTP/1.1 206 P\r\nContent-Range: bytes 0-99/99\r\n\r\n") > 0);
+    EXPECT_EQ(r.has_content_range, 0);                /* the total is the length, so the last byte is total - 1 */
+    EXPECT(parse(&r, "HTTP/1.1 206 P\r\nContent-Range: bytes 0-99/100\r\n\r\n") > 0);
+    EXPECT_EQ(r.has_content_range, 1);                /* ...and total - 1 is allowed */
+    EXPECT_EQ(r.content_range_bad, 0);
+    EXPECT_EQ(r.content_range_total, 100);
+    EXPECT_EQ(r.content_range_total_known, 1);
+    EXPECT(parse(&r, "HTTP/1.1 206 P\r\nContent-Range: bytes 5-4/10\r\n\r\n") > 0);
+    EXPECT_EQ(r.has_content_range, 0);                /* the last byte before the first */
+    EXPECT_EQ(r.content_range_bad, 1);
+    EXPECT(parse(&r, "HTTP/1.1 206 P\r\nContent-Range: bytes 0-0/0\r\n\r\n") > 0);
+    EXPECT_EQ(r.has_content_range, 0);                /* an empty file has no byte 0 to send */
+    EXPECT(parse(&r, "HTTP/1.1 206 P\r\nContent-Range: bytes 0-18446744073709551615/*\r\n\r\n") > 0);
+    EXPECT_EQ(r.has_content_range, 0);                /* a length that does not fit in 64 bits */
+    EXPECT(parse(&r, "HTTP/1.1 206 P\r\nContent-Range: bytes abc\r\n\r\n") > 0);
+    EXPECT_EQ(r.has_content_range, 0);
+    EXPECT_EQ(r.content_range_bad, 1);
+    EXPECT(parse(&r, "HTTP/1.1 206 P\r\nContent-Range: bytes 0-9/100 and more\r\n\r\n") > 0);
+    EXPECT_EQ(r.has_content_range, 0);
+    EXPECT(parse(&r, "HTTP/1.1 206 P\r\nContent-Range: items 0-9/100\r\n\r\n") > 0);
+    EXPECT_EQ(r.has_content_range, 0);                /* another unit is not a byte range */
+    EXPECT(parse(&r, "HTTP/1.1 206 P\r\nContent-Range: bytes 0-9/100\r\nContent-Range: bytes 0-9/100\r\n\r\n") > 0);
+    EXPECT_EQ(r.has_content_range, 1);                /* said twice, the same: believed */
+    EXPECT(parse(&r, "HTTP/1.1 206 P\r\nContent-Range: bytes 0-9/100\r\nContent-Range: bytes 0-9/200\r\n\r\n") > 0);
+    EXPECT_EQ(r.has_content_range, 0);                /* said twice, differently: believed neither time */
+    EXPECT_EQ(r.content_range_bad, 1);
+    EXPECT(parse(&r, "HTTP/1.1 416 R\r\nContent-Range: bytes */0\r\n\r\n") > 0);
+    EXPECT_EQ(r.content_range_unsat, 1);              /* an empty file is a legitimate 416 */
+    EXPECT_EQ(r.content_range_total, 0);
+    EXPECT_EQ(r.content_range_total_known, 1);
 
     /* framing */
     EXPECT(parse(&r, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n") > 0);

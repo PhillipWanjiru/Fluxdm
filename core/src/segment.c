@@ -747,6 +747,11 @@ static void seg_headers_complete(flux_segment_t *seg) {
             seg_fail(seg, 1, 0);
             return;
         }
+        if (r->content_range_bad) {
+            flux_set_error(FLUX_ERR_HTTP_RANGE, "server sent a Content-Range that cannot be true");
+            seg_fail(seg, 1, 0);
+            return;
+        }
         if (!r->has_content_range || r->content_range_unsat ||
             r->content_range_start != seg->req_offset) {
             flux_set_error(FLUX_ERR_HTTP_RANGE, "server returned the wrong byte range (wanted from %llu)",
@@ -754,7 +759,7 @@ static void seg_headers_complete(flux_segment_t *seg) {
             seg_fail(seg, 1, 0);
             return;
         }
-        if (dl->total_size && r->content_range_total && r->content_range_total != dl->total_size) {
+        if (dl->total_size && r->content_range_total_known && r->content_range_total != dl->total_size) {
             flux_set_error(FLUX_ERR_REMOTE_CHANGED, "file size changed on the server (%llu -> %llu)",
                            (unsigned long long)dl->total_size, (unsigned long long)r->content_range_total);
             seg_fail(seg, 1, 0);

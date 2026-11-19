@@ -428,41 +428,52 @@ static int list_has_token(const char *v, size_t len, const char *tok) {
     return 0;
 }
 
-/* Content-Range forms: S-E/T (known total), S-E/? (unknown total), ?/T (unsatisfied, 416)
- * where ? is the literal asterisk. */
-static int parse_content_range(http_response_t *r, const char *v, size_t len) {
+/* One Content-Range value (RFC 9110 section 14.4), as it was written. */
+typedef struct {
+    uint8_t  unsat;             /* the 416 form: an asterisk, a slash and the complete length */
+    uint8_t  total_known;       /* 0 when the complete length is an asterisk                 */
+    uint64_t start, end, total;
+} crange_t;
+
+/* The forms are "bytes S-E/T", the same with an asterisk for T (the length is not known) and, on a 416, "bytes"
+ * followed by an asterisk and "/T". 0 when the value is well formed and can be true; -1 when it is not. The RFC calls a value invalid when its last byte comes before its first or when the
+ * complete length is not larger than the last byte ("bytes 0-99/50", and also "bytes 0-99/99": the last byte of a
+ * file of T bytes is T - 1). A last byte of 2^64 - 1 is refused as well: S-E would not have a length that fits. */
+static int parse_content_range(crange_t *c, const char *v, size_t len) {
+    memset(c, 0, sizeof(*c));
     if (len < 7 || strncasecmp(v, "bytes", 5) != 0) return -1;
     size_t i = 5;
+    if (v[i] != ' ' && v[i] != '\t') return -1;            /* "bytes0-1/2" is not the unit followed by a range */
     while (i < len && (v[i] == ' ' || v[i] == '\t')) i++;
 
     if (i < len && v[i] == '*') {                          /* unsatisfied: asterisk/N */
         i++;
         if (i >= len || v[i] != '/') return -1;
-        uint64_t total;
-        if (parse_u64(v + i + 1, len - i - 1, &total) < 0) return -1;
-        r->content_range_unsat = 1;
-        r->content_range_total = total;
-        r->has_content_range   = 1;
+        if (parse_u64(v + i + 1, len - i - 1, &c->total) < 0) return -1;
+        c->unsat       = 1;
+        c->total_known = 1;
         return 0;
     }
 
     size_t d1 = i;
     while (i < len && v[i] >= '0' && v[i] <= '9') i++;
-    uint64_t s, e;
-    if (parse_u64(v + d1, i - d1, &s) < 0 || i >= len || v[i] != '-') return -1;
+    if (parse_u64(v + d1, i - d1, &c->start) < 0 || i >= len || v[i] != '-') return -1;
     size_t d2 = ++i;
     while (i < len && v[i] >= '0' && v[i] <= '9') i++;
-    if (parse_u64(v + d2, i - d2, &e) < 0 || i >= len || v[i] != '/' || e < s) return -1;
+    if (parse_u64(v + d2, i - d2, &c->end) < 0 || i >= len || v[i] != '/') return -1;
     i++;
-    uint64_t total = 0;
-    if (i < len && v[i] == '*') total = 0;
-    else if (parse_u64(v + i, len - i, &total) < 0) return -1;
+    if (c->end < c->start || c->end == UINT64_MAX) return -1;
 
-    r->content_range_start = s;
-    r->content_range_end   = e;
-    r->content_range_total = total;
-    r->has_content_range   = 1;
+    if (i + 1 == len && v[i] == '*') return 0;             /* an asterisk: the length is not known */
+    if (parse_u64(v + i, len - i, &c->total) < 0) return -1;
+    if (c->end >= c->total) return -1;                     /* the last byte is not inside the file */
+    c->total_known = 1;
     return 0;
+}
+
+static int crange_same(const crange_t *a, const crange_t *b) {
+    return a->unsat == b->unsat && a->total_known == b->total_known && a->start == b->start &&
+           a->end == b->end && a->total == b->total;
 }
 
 int http_parse_head(http_response_t *r, const char *buf, size_t len) {
@@ -506,7 +517,10 @@ int http_parse_head(http_response_t *r, const char *buf, size_t len) {
     if (ll > 13) copy_trunc(r->reason, sizeof(r->reason), p + 13, ll - 13);
 
     /* ── Header fields ────────────────────────────────────────────────────── */
-    int conn_close = 0, conn_keepalive = 0;
+    int      conn_close = 0, conn_keepalive = 0;
+    int      cr_seen = 0, cr_bad = 0;           /* Content-Range: a field was read; one was not believed */
+    crange_t cr;
+    memset(&cr, 0, sizeof(cr));
     p = eol + 1;
     while (p < limit) {
         eol = memchr(p, '\n', (size_t)(limit - p));
@@ -541,10 +555,14 @@ int http_parse_head(http_response_t *r, const char *buf, size_t len) {
                 r->has_content_length = 1;
                 r->content_length     = cl;
             } else if (name_is(name, nlen, "content-range")) {
-                if (parse_content_range(r, v, vlen) < 0) {
-                    flux_set_error(FLUX_ERR_HTTP_PARSE, "invalid Content-Range");
-                    return -1;
-                }
+                /* A value that cannot be true is not an error of the whole response: the response simply claims
+                 * no range (content_range_bad), and whoever asked for one decides what that means to them. Two
+                 * fields that disagree are believed neither. */
+                crange_t c;
+                if (parse_content_range(&c, v, vlen) < 0)               cr_bad = 1;
+                else if (cr_seen && !cr_bad && !crange_same(&cr, &c))   cr_bad = 1;
+                else                                                    cr = c;
+                cr_seen = 1;
             } else if (name_is(name, nlen, "transfer-encoding")) {
                 if (list_has_token(v, vlen, "chunked")) r->chunked = 1;
             } else if (name_is(name, nlen, "connection")) {
@@ -566,6 +584,17 @@ int http_parse_head(http_response_t *r, const char *buf, size_t len) {
             }
         }
         p = eol + 1;
+    }
+
+    if (cr_bad) {
+        r->content_range_bad = 1;
+    } else if (cr_seen) {
+        r->has_content_range       = 1;
+        r->content_range_unsat     = cr.unsat;
+        r->content_range_start     = cr.start;
+        r->content_range_end       = cr.end;
+        r->content_range_total     = cr.total;
+        r->content_range_total_known = cr.total_known;
     }
 
     r->keepalive = (r->version_minor >= 1) ? (uint8_t)!conn_close : (uint8_t)conn_keepalive;

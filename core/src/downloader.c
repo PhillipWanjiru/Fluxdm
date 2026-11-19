@@ -759,12 +759,15 @@ static int dl_probe(flux_download_t *dl) {
 
     if (st == 206) {
         /* Content-Range: bytes 0-0/TOTAL */
-        if (r->has_content_range && !r->content_range_unsat &&
-            r->content_range_start == 0 && r->content_range_total > 0) {
+        if (r->has_content_range && !r->content_range_unsat && r->content_range_start == 0 &&
+            r->content_range_total_known && r->content_range_total > 0) {
             total  = r->content_range_total;
             ranges = 1;
         }
-        /* A 206 we cannot make sense of is treated like a server without ranges. */
+        /* A 206 we cannot make sense of (no usable Content-Range, or one that cannot be true) is treated like a
+         * server without ranges: the download goes on as one plain stream. */
+        if (!ranges && r->content_range_bad)
+            flux_log(1, "download %u: the server's Content-Range cannot be true; using one plain stream", dl->id);
     } else {
         if (r->has_content_length && !r->chunked) total = r->content_length;
         empty = r->has_content_length && !r->chunked && r->content_length == 0;

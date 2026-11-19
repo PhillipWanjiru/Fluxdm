@@ -37,10 +37,15 @@ typedef struct http_response {
     uint8_t  has_content_length;
     uint64_t content_length;
 
-    uint8_t  has_content_range;
+    /* Content-Range (RFC 9110 section 14.4). Only a value that can be true is kept: a malformed one, one whose
+     * last byte is before its first or not before the complete length, and a second one that disagrees with the
+     * first set content_range_bad and leave has_content_range at 0. */
+    uint8_t  has_content_range;         /* a usable value: a range, or the 416 form       */
+    uint8_t  content_range_bad;         /* a value was sent and is not believed           */
     uint64_t content_range_start;
     uint64_t content_range_end;
-    uint64_t content_range_total;       /* 0 if the server sent '*'       */
+    uint64_t content_range_total;       /* the complete length, if content_range_total_known */
+    uint8_t  content_range_total_known; /* 0 when the server sent an asterisk: not "0 bytes" */
     uint8_t  content_range_unsat;       /* unsatisfied form of a 416      */
 
     uint8_t  chunked;                   /* Transfer-Encoding: chunked     */

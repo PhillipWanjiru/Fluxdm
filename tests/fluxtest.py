@@ -634,6 +634,8 @@ class Site:
       reset_after reset the connection after N body bytes ...
       reset_times ... on the first K matching requests (default 1)
       hold_after  stall the body after N bytes until site.release is set
+      crange      a function (first, last, size) -> the Content-Range value to send on a 206, for servers that
+                  get it wrong; default "bytes first-last/size"
       etag        override ETag ("" = send none); default derives from size+mtime
       last_modified  True/False (default True)
     """
@@ -641,7 +643,7 @@ class Site:
     DEFAULTS = dict(ranges=True, keepalive=False, head="ok", chunk=65536, delay=0.0,
                     chunked=False, no_length=False, auth=None, redirect=None, status=None,
                     status_times=None, status_after=0, reset_after=None, reset_times=1,
-                    hold_after=None, etag=None, last_modified=True,
+                    hold_after=None, etag=None, last_modified=True, crange=None,
                     max_active=None, limit_status=(429, None), limit_delay=0.0, script=None)
 
     def __init__(self, root, tls=None, **defaults):
@@ -887,7 +889,8 @@ class Site:
                 for k, v in common:
                     self.send_header(k, v)
                 if code == 206:
-                    self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                    cr = o["crange"](start, end, size) if o["crange"] else f"bytes {start}-{end}/{size}"
+                    self.send_header("Content-Range", cr)
                 if o["chunked"]:
                     self.send_header("Transfer-Encoding", "chunked")
                 elif o["no_length"]:

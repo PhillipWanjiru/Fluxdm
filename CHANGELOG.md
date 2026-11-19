@@ -115,6 +115,14 @@ contain incompatible changes; they are listed under **Changed** or **Removed** a
   only a relative target was cleaned. The core now removes the dot segments of every address it parses, the one
   you give included. Redirects from `https` to `http` are still followed, as [SECURITY.md](SECURITY.md) says, and
   credentials still go only to the same origin. Twelve unit checks and one behaviour check fail on the old core.
+- **A `Content-Range` that cannot be true is no longer believed.** `bytes 0-99/50` (a last byte past the complete
+  length) was accepted and the download was sized from it: a server that sent one to the probe made the core plan a
+  file of 50 bytes, then stop with "file size changed" when the plain request returned the whole file. A value like
+  that (RFC 9110 section 14.4 calls it invalid), a malformed one, and two fields that disagree now leave the
+  response claiming no range. The probe goes on as one plain stream and the download completes; a segment that is
+  sent one ends with a range error instead of writing what it was given. A bad value used to fail the whole
+  response head as a parse error. An asterisk for the length now means "not known" explicitly, and not "0 bytes".
+  Fifteen unit checks and one behaviour check fail on the old core.
 
 ### Security
 

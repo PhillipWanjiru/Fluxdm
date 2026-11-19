@@ -319,6 +319,40 @@ def test_redirects():
     site.stop()
 
 
+def test_content_range_lies():
+    info("Content-Range that cannot be true")
+    size = 400 * 1024
+    mkfile("lie.bin", size)
+    c = CORE.connect()
+
+    # Every 206 says the file is 5 bytes long and that more than that was sent. Nothing about it can be believed, so
+    # the core must not size the download from it: it asks for the file again without a range and gets all of it.
+    site = Site(SRV, crange=lambda first, last, total: f"bytes {first}-{last + 9}/5")
+    dl, res, dest = fetch(c, site, "/lie.bin", segments=4)
+    verify("an impossible Content-Range on the probe: one plain stream, the right bytes", c, dl, res, dest, "lie.bin")
+    plain = [r for r in site.requests("/lie.bin", "GET") if not r[2]]
+    expect(plain, "...fetched without a Range header", site.requests("/lie.bin"))
+    site.stop()
+
+    # The probe is told the truth and the segments are lied to: the download ends with a range error instead of
+    # trusting what it was sent (it was started, so its partial file and resume file stay for a later try).
+    def lie_after_probe(first, last, total):
+        return f"bytes {first}-{last}/{total}" if first == 0 and last == 0 else f"bytes {first}-{last}/{last}"
+    mkfile("lie_seg.bin", (1 << 20) + 17)               # big enough to be split: the segments ask for ranges
+    site = Site(SRV, crange=lie_after_probe)
+    dl, res, dest = fetch(c, site, "/lie_seg.bin", segments=4, timeout=60)
+    expect(res and res[0] == "error" and res[1]["code"] == ERR["RANGE"],
+           "an impossible Content-Range on a segment ends the download with a range error", res)
+    site.stop()
+
+    # An honest server that sends the last byte of the file: "bytes N-1 / N" is exactly as large as it may be.
+    site = Site(SRV)
+    dl, res, dest = fetch(c, site, "/lie.bin", segments=4)
+    verify("a last byte equal to the total minus one is fine", c, dl, res, dest, "lie.bin")
+    site.stop()
+    c.close()
+
+
 def test_basic_auth():
     info("HTTP Basic auth from URL userinfo")
     site = Site(SRV)
@@ -1582,7 +1616,7 @@ def test_throughput():
 # ═══ Main ═════════════════════════════════════════════════════════════════════
 TESTS = [
     test_identity, test_sizes_and_segments, test_empty_file, test_server_flavours, test_url_forms, test_redirects,
-    test_basic_auth, test_checksums, test_failure_paths, test_retry_policies, test_retry_budget, test_rate_limits,
+    test_content_range_lies, test_basic_auth, test_checksums, test_failure_paths, test_retry_policies, test_retry_budget, test_rate_limits,
     test_rate_limit_patience, test_rate_limit_queue, test_disk_errors,
     test_pause_resume, test_pause_resume_storm, test_cancel_cleanup, test_interruptible_probe,
     test_bandwidth_limits, test_duplicates_and_ids, test_resume_after_shutdown, test_resume_after_sigterm,
