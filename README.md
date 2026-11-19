@@ -95,7 +95,7 @@ specified in [docs/IPC_PROTOCOL.md](docs/IPC_PROTOCOL.md).
 | Download engine | [`core/`](core) | C11 | **Working.** Extensively tested (unit, integration, behaviour, sanitizers). |
 | IPC protocol | [`ipc/`](ipc) | C headers | **Stable**, protocol version 1. |
 | Daemon | [`daemon/`](daemon) | Java 21, Spring Boot 3.2 | **Working.** REST, STOMP, SQLite, queue, recovery. Tested with a harness; `mvn package` builds it. |
-| Engine layer | [`engine/`](engine) | C++17 | **Library, not wired in.** Segment tuning, buffers and BitTorrent building blocks; built and unit-tested standalone. |
+| Engine layer | [`engine/`](engine) | C++17 | **Frozen prototype, not shipped.** Segment tuning, buffers and BitTorrent building blocks; built and unit-tested standalone, linked into nothing. |
 | Browser extension | [`extension/`](extension) | JavaScript (Manifest V3) | **Skeleton.** Offers each browser download to a native-messaging host and cancels the browser's own copy only if the host accepts it; the host cannot pass anything on yet, so the extension changes nothing and loading it is safe. Video capture is [designed](docs/VIDEO_CAPTURE.md), not built. |
 | Desktop UI | [`ui/`](ui) | React, Redux, Electron | **Working.** Follows the daemon live; add, pause, resume, retry, remove; scheduler; global speed limit; daemon health. Tested with Jest and in a browser, and run by hand in Electron against the real daemon; not yet run against it in CI. See [Run the desktop UI](#run-the-desktop-ui). |
 
