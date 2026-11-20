@@ -26,6 +26,8 @@ sudo apt install build-essential libssl-dev python3 openjdk-21-jdk     # what th
 bash tests/run_all.sh              # C unit + integration + behaviour suites (several minutes)
 bash tests/run_all.sh --quick      # the same, without the large throughput run
 bash tests/run_all.sh --no-core    # unit tests only (seconds)
+bash tests/check_binary.sh         # the hardening of core/fluxdm-core, read back from the file (PIE, RELRO, ...)
+bash tests/test_check_binary.sh    # breaks each of those properties in turn to show that the check notices
 
 bash tests/run_daemon_tests.sh     # Java suites (add --no-e2e to skip the real-core suite, --no-maven to skip the Maven step)
 bash tests/smoke_api.sh            # the built daemon's API defences over real HTTP and WebSocket (needs the jar and the core built)
@@ -56,6 +58,7 @@ test starts its **own** core on a private socket, so a daemon or core you are ru
 | **Engine** | `bash tests/run_engine_tests.sh` | g++, `libssl-dev` | The C++ engine layer: segment manager, adaptive tuner, buffer manager, bencode and `.torrent` metadata parsing, magnet links, SHA-1, peer discovery. Compiles directly with `g++`; no CMake needed. |
 | **Extension** | `bash tests/run_extension_tests.sh` | Node.js 18+, python3 | The browser extension: its background script against a stand-in for the `chrome.*` APIs (the browser's own download is cancelled only after FluxDM accepted it; a missing, failing or silent host, or any other reply, leaves it alone; private windows are never offered; the manifest asks only for what the code uses), and its native-messaging host as a real process over Chrome's framing (bad JSON, falsy and non-object messages, oversized and truncated frames). |
 | **UI** | `npm run lint`, `npm test`, `npm run test:electron`, `npm run build` in `ui/` | Node.js 20+ | The desktop UI's model, store and components with Jest, and the Electron shell's rules with `node --test`. See [The desktop UI](#the-desktop-ui). |
+| **Binary hardening** | `bash tests/check_binary.sh [file]`, `bash tests/test_check_binary.sh` | binutils (`readelf`), gcc | `check_binary.sh` reads eight properties back from the built core: position-independent executable, full RELRO, non-executable stack, no text relocations, no RPATH or RUNPATH, the stack protector, fortified libc calls and, on x86-64, control-flow protection. The self-test builds a small program with everything on, which must pass, and again with one property removed at a time, each of which must fail and name it. The flags that ask for the properties are in `core/Makefile`. |
 | **Capture design** | `python3 tests/capture_model_check.py` | python3 | The formulas of [VIDEO_CAPTURE.md](VIDEO_CAPTURE.md) (the offer threshold, the classification of parameters, range algebra, the HLS and DASH rules, the connection model, scheduling bounds, expiry, route order) against brute force, exhaustive search or simulation, and the numbers of every worked example. See [The video-capture design](#the-video-capture-design). |
 
 ## What the behaviour suite covers
@@ -289,7 +292,7 @@ Ubuntu runner:
 | Job | Runs |
 |---|---|
 | **hygiene** | ShellCheck over every shell script; the git-hook tests (`.github/scripts/test-hooks.sh`); the capture design's formula check and its mutation check; the Conventional Commits check over the commits of the push or pull request |
-| **core** | Release build of the core; the three C unit suites (ASan + UBSan); the integration suite; the behaviour suite (`--quick`) |
+| **core** | Release build of the core; the three C unit suites (ASan + UBSan); the hardening of the built binary, read back from the file; the integration suite; the behaviour suite (`--quick`) |
 | **core-sanitizers** | The core built with ASan + UBSan, then with ThreadSanitizer, each driven by the integration suite; `UBSAN_OPTIONS` and `TSAN_OPTIONS` are set to `halt_on_error=1`, so a report ends the run instead of scrolling past |
 | **daemon** | `mvn package` (compiles the daemon against real Spring and runs the build), the Java suites including the end-to-end suite against the real core, and the API smoke test against the jar that was just built |
 | **engine** | The C++ engine build and its tests |

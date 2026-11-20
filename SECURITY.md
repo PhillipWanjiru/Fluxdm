@@ -61,6 +61,10 @@ time to fix the problem before you disclose it.
   that was requested, frame magic, version and length, URL and path lengths, embedded NUL bytes, and
   the structure of a `.fluxpart` file before any of it is used. The decoders are tested with garbage,
   truncated and oversized input under AddressSanitizer and UndefinedBehaviorSanitizer.
+- **The core is built hardened, and the build is checked.** A position-independent executable with full RELRO,
+  a non-executable stack, the stack protector and stack-clash protection, fortified libc calls and, on x86-64,
+  control-flow protection (IBT and shadow stack). The flags are written in `core/Makefile` and not left to
+  the compiler's defaults, and `tests/check_binary.sh` reads each property back from the built file, in CI too.
 - **A resume is refused when the remote file changed** (validator and size mismatch), so a partial
   file is never spliced with a different version of the file.
 - **The resume file is private and holds no password.** `<download>.fluxpart` is created mode `0600`, is

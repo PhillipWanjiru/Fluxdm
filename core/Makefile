@@ -6,6 +6,7 @@
 #   make          — build release binary
 #   make debug    — build with ASan + UBSan + debug symbols
 #   make tsan     — build with ThreadSanitizer (run `make clean` first)
+#   make check-binary — read the hardening back from the built file (needs readelf)
 #   make clean    — remove build artefacts
 #   make install  — copy binary to /usr/local/bin
 
@@ -41,6 +42,29 @@ SRCS := \
 
 OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(SRCS))
 
+# ── Hardening ─────────────────────────────────────────────────────────────────
+# Stated here, not left to the compiler's defaults: Ubuntu's gcc turns most of these on by itself, other
+# distributions' do not, and a flag that is only a default is lost without a word when the toolchain changes.
+# `make check-binary` (tests/check_binary.sh) reads the result back from the built file; CI runs it.
+#
+#   -fPIE -pie            position-independent executable: ASLR moves the code, not only the heap and stack
+#   -z relro -z now       the GOT is read-only once start-up is over (full RELRO)
+#   -z noexecstack        no executable stack
+#   -fstack-protector-strong, -fstack-clash-protection
+#   -fcf-protection=full  IBT and shadow-stack landing pads (x86 only: left out where the compiler refuses it)
+#   -D_FORTIFY_SOURCE=3   bounds-checked libc calls where gcc 12 and glibc 2.34 allow it, else 2
+#
+# cc-option gives $(1) back when the compiler accepts it for this target and nothing when it does not.
+cc-option = $(shell $(CC) -Werror $(1) -x c -c -o /dev/null /dev/null 2>/dev/null && printf '%s' '$(1)')
+
+FORTIFY_LEVEL := $(shell printf '\043include <string.h>\n' | $(CC) -O2 -D_FORTIFY_SOURCE=3 -Werror -x c -E - >/dev/null 2>&1 && echo 3 || echo 2)
+
+HARDEN_CFLAGS := -fPIE -fstack-protector-strong \
+	$(call cc-option,-fstack-clash-protection) \
+	$(call cc-option,-fcf-protection=full) \
+	-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=$(FORTIFY_LEVEL)
+HARDEN_LDFLAGS := -pie -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack
+
 # ── Flags ─────────────────────────────────────────────────────────────────────
 CFLAGS_COMMON := \
 	-std=c11                    \
@@ -51,9 +75,8 @@ CFLAGS_COMMON := \
 	-Wformat=2                  \
 	-Wstrict-prototypes         \
 	-Wmissing-prototypes        \
-	-fstack-protector-strong    \
+	$(HARDEN_CFLAGS)            \
 	-D_GNU_SOURCE               \
-	-D_FORTIFY_SOURCE=2         \
 	-I$(INC_DIR)                \
 	-I$(IPC_INC)
 
@@ -62,7 +85,7 @@ CFLAGS_DEBUG   := $(CFLAGS_COMMON) -Og -g3 -DDEBUG \
 	-fsanitize=address,undefined \
 	-fno-omit-frame-pointer
 
-LDFLAGS_COMMON := -lpthread -lssl -lcrypto
+LDFLAGS_COMMON := -lpthread -lssl -lcrypto $(HARDEN_LDFLAGS)
 LDFLAGS_RELEASE := $(LDFLAGS_COMMON) -flto
 LDFLAGS_DEBUG   := $(LDFLAGS_COMMON) -fsanitize=address,undefined
 
@@ -71,7 +94,7 @@ CFLAGS  := $(CFLAGS_RELEASE)
 LDFLAGS := $(LDFLAGS_RELEASE)
 
 # ── Rules ─────────────────────────────────────────────────────────────────────
-.PHONY: all debug tsan clean install check-deps
+.PHONY: all debug tsan clean install check-deps check-binary
 
 all: check-deps $(BIN)
 	@echo ""
@@ -111,6 +134,10 @@ clean:
 install: $(BIN)
 	@install -m 755 $(BIN) /usr/local/bin/$(BIN)
 	@echo "  ✔  Installed to /usr/local/bin/$(BIN)"
+
+# The hardening above, read back from the built file. Fails when a property is missing.
+check-binary: $(BIN)
+	@bash ../tests/check_binary.sh $(BIN)
 
 check-deps:
 	@command -v $(CC) >/dev/null 2>&1 || \

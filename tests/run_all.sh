@@ -3,8 +3,10 @@
 #
 # Runs every test suite of the C core, in order of increasing cost:
 #   1. unit tests        (errors, bandwidth, checksum, resume, host gate, URL / HTTP parsing, IPC framing)
-#   2. integration smoke (a private fluxdm-core instance, the real IPC protocol)
-#   3. behaviour suite   (retries, pause/resume, HTTPS, crash recovery, concurrency, IPC abuse ...)
+#      and the check that the binary's hardening is noticed when it is missing (check_binary.sh)
+#   2. the release binary's hardening, read back from the file (skipped when FLUXDM_CORE names another build)
+#   3. integration smoke (a private fluxdm-core instance, the real IPC protocol)
+#   4. behaviour suite   (retries, pause/resume, HTTPS, crash recovery, concurrency, IPC abuse ...)
 #
 # Options:
 #   --quick     shorter behaviour suite (skips the big throughput run)
@@ -51,12 +53,17 @@ fi
 run_step "Unit tests"        ./test_unit
 run_step "Unit tests (URL / HTTP / IPC framing)" ./test_unit_io
 run_step "Unit tests (protocol layer, limiter)" ./test_unit_net
+run_step "Hardening check notices what it should" bash test_check_binary.sh
 
 if [[ $WITH_CORE -eq 1 ]]; then
     CORE_BIN="${FLUXDM_CORE:-$SCRIPT_DIR/../core/fluxdm-core}"
     if [[ ! -x "$CORE_BIN" ]]; then
         echo -e "\n  ${YELLOW}⚠${RESET}  $CORE_BIN not found — building it"
         make -s -C "$SCRIPT_DIR/../core" || { echo -e "  ${RED}✘  core build failed${RESET}"; exit 1; }
+    fi
+    # A sanitizer build is not the release binary, and does not claim the same properties.
+    if [[ -z "${FLUXDM_CORE:-}" ]]; then
+        run_step "Release binary is hardened" bash check_binary.sh "$CORE_BIN"
     fi
     run_step "Integration tests"  python3 test_integration.py
     run_step "Core behaviour tests" python3 test_core.py $QUICK

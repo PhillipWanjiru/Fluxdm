@@ -159,6 +159,14 @@ contain incompatible changes; they are listed under **Changed** or **Removed** a
   Kelvin sign (U+212A) was read as a `k`, before the value was looked up. A real request is unlikely to carry
   such characters, and no way to use this was found, but only printable ASCII with spaces or tabs around it is
   accepted now.
+- **The core's hardening is stated in its Makefile and read back from the binary.** The build relied on Ubuntu's
+  compiler defaults for a position-independent executable and full RELRO, so another distribution's toolchain
+  would have lost them without a word. `core/Makefile` now asks for each one: `-fPIE -pie`, `-z relro -z now`,
+  `-z noexecstack`, the stack protector and stack-clash protection, `-fcf-protection=full` where the target has
+  it, and `_FORTIFY_SOURCE=3` where gcc 12 and glibc 2.34 allow it (2 otherwise; the Makefile said 2 before).
+  `tests/check_binary.sh` reads eight properties back from the built file, the test runner and CI run it, and
+  `tests/test_check_binary.sh` builds a small program with one property removed at a time to show that the check
+  notices each of them.
 
 ## [0.1.0] - 2026-10-28
 
