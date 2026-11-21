@@ -63,6 +63,9 @@ jobs:
       - name: Unit, integration and behaviour suites
         run: bash tests/run_all.sh --quick
 
+      - name: ... and the sandbox tests fail when the system call filter is broken
+        run: python3 -I tests/mutation_sandbox.py
+
   core-sanitizers:
     name: core-sanitizers (${{ matrix.name }})
     runs-on: ubuntu-24.04

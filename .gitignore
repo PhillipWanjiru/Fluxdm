@@ -16,6 +16,8 @@
 # ── Test binaries and scratch directories (rebuilt by tests/Makefile and run_*.sh)
 /tests/test_unit
 /tests/test_unit_io
+/tests/test_unit_sandbox
+/tests/test_unit_sandbox_plain
 /tests/test_unit_net
 /tests/test_engine
 /tests/.daemon_build/

@@ -2,7 +2,8 @@
 # FluxDM — tests/run_all.sh
 #
 # Runs every test suite of the C core, in order of increasing cost:
-#   1. unit tests        (errors, bandwidth, checksum, resume, host gate, URL / HTTP parsing, IPC framing)
+#   1. unit tests        (errors, bandwidth, checksum, resume, host gate, URL / HTTP parsing, IPC framing,
+#      no_new_privs and the system call filter, built with the sanitizers and plain)
 #      and the check that the binary's hardening is noticed when it is missing (check_binary.sh)
 #   2. the release binary's hardening, read back from the file (skipped when FLUXDM_CORE names another build)
 #   3. integration smoke (a private fluxdm-core instance, the real IPC protocol)
@@ -47,12 +48,14 @@ run_step() {            # run_step "<title>" <command...>
     fi
 }
 
-if ! make -s unit unit-io unit-net; then
+if ! make -s unit unit-io unit-net unit-sandbox; then
     echo -e "  ${RED}✘  could not build the unit tests${RESET}"; exit 1
 fi
 run_step "Unit tests"        ./test_unit
 run_step "Unit tests (URL / HTTP / IPC framing)" ./test_unit_io
 run_step "Unit tests (protocol layer, limiter)" ./test_unit_net
+run_step "Unit tests (no_new_privs, system call filter; sanitizer build)" ./test_unit_sandbox
+run_step "Unit tests (no_new_privs, system call filter; plain build as shipped)" ./test_unit_sandbox_plain
 run_step "Hardening check notices what it should" bash test_check_binary.sh
 
 if [[ $WITH_CORE -eq 1 ]]; then

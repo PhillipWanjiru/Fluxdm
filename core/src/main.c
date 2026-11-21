@@ -5,7 +5,7 @@
  *
  * Usage:
  *   fluxdm-core [--sock <path>] [--limit <bytes_per_sec>] [--log <0|1|2>]
- *               [--patience <seconds>]
+ *               [--patience <seconds>] [--no-seccomp]
  */
 
 #include "../include/downloader.h"
@@ -14,6 +14,7 @@
 #include "../include/version.h"
 #include "ipc/sock_path.h"
 #include "ipc/socket_server.h"
+#include "sandbox.h"
 #include <errno.h>
 #include <signal.h>
 #include <stdio.h>
@@ -31,6 +32,23 @@ static flux_ipc_server_t g_ipc_server;
 static void handle_signal(int sig) {
     (void)sig;
     flux_ipc_stop(&g_ipc_server);
+}
+
+/* Give up what a downloader never needs (sandbox.h). Nothing here is fatal: a kernel without seccomp, or one that
+ * says no, leaves the core working, with a line in the log saying what is missing. Runs before the first thread is
+ * created, because the filter covers only the threads that come after it. */
+static void enter_sandbox(int want_seccomp) {
+    if (flux_sandbox_no_new_privs() < 0)
+        flux_log(1, "sandbox: cannot set no_new_privs: %s", strerror(errno));
+
+    if (!want_seccomp) {
+        flux_log(1, "sandbox: system call filter off (--no-seccomp or FLUXDM_NO_SECCOMP)");
+        return;
+    }
+    int n = flux_sandbox_seccomp(EPERM);
+    if (n > 0)       flux_log(1, "sandbox: no new privileges; %d system calls refused", n);
+    else if (n == 0) flux_log(1, "sandbox: no system call filter for this architecture");
+    else             flux_log(1, "sandbox: cannot install the system call filter: %s", strerror(errno));
 }
 
 /* Every segment needs a socket: lift the soft open-file limit to the hard one. */
@@ -55,6 +73,7 @@ typedef struct {
     const char *sock_path;       /* NULL = default           */
     int         patience_set;    /* --patience was given     */
     uint32_t    patience_ms;
+    int         seccomp;         /* install the system call filter (default) */
 } flux_args_t;
 
 static void usage(FILE *out) {
@@ -68,6 +87,9 @@ static void usage(FILE *out) {
         "  --patience <seconds>  How long a download keeps waiting for a server that answers\n"
         "                        429 / 503 while it serves none of our connections before\n"
         "                        it fails, 0 = fail at the first refusal (default 300)\n"
+        "  --no-seccomp          Do not install the system call filter that refuses exec, ptrace,\n"
+        "                        namespaces, mounts, modules and the like (also FLUXDM_NO_SECCOMP=1).\n"
+        "                        no_new_privs stays on either way\n"
         "  --version             Print the version and exit\n"
         "  --help                Show this message\n", FLUXDM_VERSION);
 }
@@ -87,6 +109,9 @@ static int parse_uint(const char *s, unsigned long long *out) {
 static int parse_args(int argc, char **argv, flux_args_t *args) {
     memset(args, 0, sizeof(*args));
     args->log_level = 1;
+    args->seccomp   = 1;
+    const char *no_seccomp = getenv("FLUXDM_NO_SECCOMP");      /* anything but empty or 0 */
+    if (no_seccomp && *no_seccomp && strcmp(no_seccomp, "0") != 0) args->seccomp = 0;
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -110,6 +135,8 @@ static int parse_args(int argc, char **argv, flux_args_t *args) {
             args->patience_ms  = (uint32_t)(v * 1000u);
         } else if (strcmp(a, "--sock") == 0 && has_value) {
             args->sock_path = argv[++i];
+        } else if (strcmp(a, "--no-seccomp") == 0) {
+            args->seccomp = 0;
         } else if (strcmp(a, "--version") == 0) {
             printf("fluxdm-core %s\n", FLUXDM_VERSION);
             exit(0);
@@ -161,6 +188,7 @@ int main(int argc, char **argv) {
     if (args.patience_set) flux_gate_set_patience_ms(args.patience_ms);
     raise_fd_limit();
     signal(SIGPIPE, SIG_IGN);                   /* broken pipes are reported through return codes */
+    enter_sandbox(args.seccomp);                /* before the first thread, and before anything from outside is read */
 
     if (flux_registry_init(&g_registry) < 0) {
         fprintf(stderr, "[fluxdm-core] cannot initialise: %s\n", flux_last_error_str());

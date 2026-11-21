@@ -65,6 +65,22 @@ time to fix the problem before you disclose it.
   a non-executable stack, the stack protector and stack-clash protection, fortified libc calls and, on x86-64,
   control-flow protection (IBT and shadow stack). The flags are written in `core/Makefile` and not left to
   the compiler's defaults, and `tests/check_binary.sh` reads each property back from the built file, in CI too.
+- **The core gives up what a downloader never needs.** Before it reads anything from outside, the core sets
+  `no_new_privs` and installs a seccomp filter that refuses, with `EPERM`, the system calls it has no use for:
+  `execve` and `execveat`; `ptrace` and the other ways into a process; namespaces (`unshare`, `setns`, `clone`
+  with a `CLONE_NEW*` flag) and mounts; kernel modules, `kexec`, `reboot`; `bpf`, `perf_event_open`,
+  `userfaultfd`, `io_uring` and keyrings; the clock and the host name; the `ioctl` calls that type into the
+  terminal the core was started from; and sockets of any family but `AF_UNIX`, `AF_INET`, `AF_INET6` and
+  `AF_NETLINK`. A call made through another architecture's system call table ends the process. So a flaw in a
+  parser could not be turned into a shell by the usual routes. It is a deny-list on purpose: an allow-list is
+  stronger on paper, and breaks on the first libc, name-service module or kernel that makes a call nobody listed,
+  which for a daemon on a desktop means a download manager that stops working after an update. The filter does
+  not limit the files the core can touch or the network it can reach: those are the job of the folder it
+  writes to and of the host gate. `--no-seccomp` or `FLUXDM_NO_SECCOMP=1` turns the filter off (for a debugger,
+  say); `no_new_privs` stays on either way, and a kernel that has no seccomp leaves the core running with a
+  line in its log. `tests/test_unit_sandbox.c` states every refused call on its own, apart from the source;
+  `tests/mutation_sandbox.py` breaks the filter 16 ways to show that the suite notices; and the behaviour suite
+  makes three of the calls from inside a download worker of the shipped binary, with and without the filter.
 - **A resume is refused when the remote file changed** (validator and size mismatch), so a partial
   file is never spliced with a different version of the file.
 - **The resume file is private and holds no password.** `<download>.fluxpart` is created mode `0600`, is

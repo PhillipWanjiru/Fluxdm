@@ -13,8 +13,10 @@ bandwidth limits, pause / resume (also while probing),
 cancel cleanup, checksums, resume after SIGKILL / SIGTERM / shutdown (including
 a changed remote file), duplicate detection, failure paths, concurrency, IPC
 robustness (garbage, oversized frames, slow readers, client limits), disk
-errors, and fd / thread leaks.
+errors, the sandbox (no_new_privs and the system call filter, seen from outside and from inside a worker
+thread), and fd / thread leaks.
 """
+import errno
 import os
 import re
 import resource
@@ -933,6 +935,101 @@ def test_disk_errors():
     site.stop()
 
 
+# ═══ Sandbox ══════════════════════════════════════════════════════════════════
+def _thread_states(pid):
+    """{tid: {"Seccomp": n, "NoNewPrivs": n}} for every thread of a running process."""
+    states = {}
+    for tid in os.listdir(f"/proc/{pid}/task"):
+        try:
+            fields = {}
+            for line in Path(f"/proc/{pid}/task/{tid}/status").read_text().splitlines():
+                key, _, val = line.partition(":")
+                if key in ("Seccomp", "NoNewPrivs"):
+                    fields[key] = int(val.strip())
+            states[int(tid)] = fields
+        except (OSError, ValueError):
+            pass                                        # the thread ended while we looked
+    return states
+
+
+def test_sandbox():
+    info("Sandbox: no new privileges and the system call filter, in the binary that ships")
+    help_text = subprocess.run([CORE.binary, "--help"], capture_output=True, text=True).stdout
+    expect("--no-seccomp" in help_text and "FLUXDM_NO_SECCOMP" in help_text, "--help documents --no-seccomp and its variable")
+
+    # A probe preloaded into the core that makes calls a sandboxed core must not be able to make, from a worker thread.
+    cc = shutil.which("gcc") or shutil.which("cc")
+    shim = ROOT / "shim_probe.so"
+    built = bool(cc) and subprocess.run(
+        [cc, "-shared", "-fPIC", "-O1", "-o", str(shim), str(PROJECT / "tests" / "shim_probe.c"), "-ldl", "-lpthread"],
+        capture_output=True).returncode == 0
+    if not built:
+        warn("no C compiler: the probe that calls exec, unshare and socket from the core's own threads is skipped")
+
+    size = 4 << 20
+    mkfile("sb.bin", size)
+    asan = os.environ.get("ASAN_OPTIONS", "")
+
+    def variant(label, filtered, args=(), env=None):
+        site = Site(SRV)
+        site.hold("/sb.bin", after=128 * 1024, chunk=32768)
+        probe_out = ROOT / f"probe_{nid()}.txt"
+        e = {"FLUXSHIM_OUT": str(probe_out),
+             "ASAN_OPTIONS": (asan + ":" if asan else "") + "verify_asan_link_order=0"}   # a preloaded library is fine
+        e.update(env or {})
+        core = fresh_core(args=list(args), env=e, preload=str(shim) if built else None)
+        try:
+            if filtered and re.search(r"cannot install the system call filter|no system call filter", core.log_text()):
+                warn(f"{label}: this kernel or architecture does not take the filter; skipped")
+                return
+            c = core.connect()
+            dl, dest = nid(), outpath()
+            expect(c.start_ok(dl, site.url("/sb.bin"), dest, segments=4), f"{label}: a download starts")
+            expect(c.wait_done(dl, 256 * 1024, 20), f"{label}: it is in flight, so worker threads exist")
+
+            states = _thread_states(core.pid)
+            want = 2 if filtered else 0
+            expect(len(states) >= 2, f"{label}: the core has its main thread and workers ({len(states)} threads)")
+            expect(all(s.get("Seccomp") == want for s in states.values()),
+                   f"{label}: every thread has Seccomp: {want}", states)
+            expect(all(s.get("NoNewPrivs") == 1 for s in states.values()),
+                   f"{label}: every thread has NoNewPrivs: 1, filter or not", states)
+            log = core.log_text()
+            if filtered:
+                expect(re.search(r"sandbox: no new privileges; \d+ system calls refused", log),
+                       f"{label}: the log says what was applied", log[-400:])
+            else:
+                expect("system call filter off" in log, f"{label}: the log says the filter is off", log[-400:])
+
+            site.release.set()
+            res = c.wait_terminal(dl, 60)
+            verify(f"{label}: the download completes with the right bytes", c, dl, res, dest, "sb.bin")
+
+            if built:
+                lines = probe_out.read_text().splitlines() if probe_out.exists() else []
+                if expect(lines, f"{label}: the probe ran inside the core", lines):
+                    f = dict(kv.split("=") for kv in lines[0].split())
+                    expect(f["pid"] != f["tid"], f"{label}: ... in a worker thread, not the main one", lines[0])
+                    got = (int(f["execve"]), int(f["unshare"]), int(f["socket"]))
+                    if filtered:
+                        expect(got == (errno.EPERM,) * 3,
+                               f"{label}: execve, unshare and a raw-family socket are refused with EPERM", lines[0])
+                    else:
+                        expect(got[0] == errno.EFAULT and got[1] == errno.EINVAL and got[2] != errno.EPERM,
+                               f"{label}: ... and without it the kernel answers for itself", lines[0])
+            expect(core.alive(), f"{label}: the core is still running")
+            c.close()
+        finally:
+            core.stop()
+            site.stop()
+
+    variant("filter on by default", True)
+    variant("--no-seccomp", False, args=["--no-seccomp"])
+    variant("FLUXDM_NO_SECCOMP=1", False, env={"FLUXDM_NO_SECCOMP": "1"})
+    variant("FLUXDM_NO_SECCOMP=0 leaves it on", True, env={"FLUXDM_NO_SECCOMP": "0"})
+    variant("FLUXDM_NO_SECCOMP empty leaves it on", True, env={"FLUXDM_NO_SECCOMP": ""})
+
+
 # ═══ Control: pause / resume / cancel / limits ════════════════════════════════
 def test_pause_resume():
     info("Pause / resume (deterministic: the server stalls every connection until released)")
@@ -1617,7 +1714,7 @@ def test_throughput():
 TESTS = [
     test_identity, test_sizes_and_segments, test_empty_file, test_server_flavours, test_url_forms, test_redirects,
     test_content_range_lies, test_basic_auth, test_checksums, test_failure_paths, test_retry_policies, test_retry_budget, test_rate_limits,
-    test_rate_limit_patience, test_rate_limit_queue, test_disk_errors,
+    test_rate_limit_patience, test_rate_limit_queue, test_disk_errors, test_sandbox,
     test_pause_resume, test_pause_resume_storm, test_cancel_cleanup, test_interruptible_probe,
     test_bandwidth_limits, test_duplicates_and_ids, test_resume_after_shutdown, test_resume_after_sigterm,
     test_resume_after_sigkill, test_resume_validation, test_resume_credentials, test_second_instance, test_concurrent_downloads,

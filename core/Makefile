@@ -34,6 +34,7 @@ SRCS := \
 	$(SRC_DIR)/bandwidth.c     \
 	$(SRC_DIR)/checksum.c      \
 	$(SRC_DIR)/errors.c        \
+	$(SRC_DIR)/sandbox.c       \
 	$(PROTO_SRC)/http.c        \
 	$(PROTO_SRC)/https.c       \
 	$(IPC_SRC)/frame_io.c      \

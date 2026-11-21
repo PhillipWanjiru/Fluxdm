@@ -3,12 +3,14 @@
 #   make unit          build test_unit     (errors, bandwidth, checksum, resume, http, host gate ...)
 #   make unit-io       build test_unit_io  (URL handling, HTTP head parser, IPC framing, default socket path)
 #   make unit-net      build test_unit_net (the same layers from another angle, plus the limiter's burst depth)
-#   make run-unit      build and run all three unit suites
+#   make unit-sandbox  build test_unit_sandbox (no_new_privs, the system call filter), twice: with the sanitizers
+#                      and plain, the configuration the core ships in
+#   make run-unit      build and run all the unit suites
 #   make integration   smoke tests against a private core instance (needs ../core/fluxdm-core)
 #   make core-tests    the full behavioural suite (several minutes; add QUICK=1 for a shorter run)
 #   make clean
 #
-# Everything is built with AddressSanitizer + UndefinedBehaviorSanitizer.
+# Everything is built with AddressSanitizer + UndefinedBehaviorSanitizer, except test_unit_sandbox_plain.
 
 CC      := gcc
 CFLAGS  := -std=c11 -Wall -Wextra -g3 -O0 -D_GNU_SOURCE \
@@ -44,9 +46,16 @@ NET_SRCS := test_unit_net.c \
         ../core/src/connection.c \
         ../core/src/ipc/frame_io.c
 
-.PHONY: all unit unit-io unit-net run-unit integration core-tests clean
+SANDBOX_SRCS := test_unit_sandbox.c \
+        ../core/src/sandbox.c
 
-all: unit unit-io unit-net
+# The sanitizers change what the filter must allow (the leak checker needs ptrace), so the suite is also built
+# without them: that is the configuration the core is released in.
+PLAIN_CFLAGS := -std=c11 -Wall -Wextra -O2 -D_GNU_SOURCE -I../core/include -I../core/src -I../ipc
+
+.PHONY: all unit unit-io unit-net unit-sandbox run-unit integration core-tests clean
+
+all: unit unit-io unit-net unit-sandbox
 
 unit: $(SRCS)
 	@echo "  CC  test_unit"
@@ -63,10 +72,19 @@ unit-net: $(NET_SRCS) ../core/src/ipc/frame_io.h
 	@$(CC) $(CFLAGS) -o test_unit_net $(NET_SRCS) $(LDFLAGS)
 	@echo "  ✔  Built test_unit_net (ASan + UBSan enabled)"
 
-run-unit: unit unit-io unit-net
+unit-sandbox: $(SANDBOX_SRCS) ../core/src/sandbox.h
+	@echo "  CC  test_unit_sandbox"
+	@$(CC) $(CFLAGS) -o test_unit_sandbox $(SANDBOX_SRCS) $(LDFLAGS)
+	@echo "  CC  test_unit_sandbox_plain"
+	@$(CC) $(PLAIN_CFLAGS) -o test_unit_sandbox_plain $(SANDBOX_SRCS) -lpthread
+	@echo "  ✔  Built test_unit_sandbox (ASan + UBSan) and test_unit_sandbox_plain"
+
+run-unit: unit unit-io unit-net unit-sandbox
 	@./test_unit
 	@./test_unit_io
 	@./test_unit_net
+	@./test_unit_sandbox
+	@./test_unit_sandbox_plain
 
 integration:
 	@echo "  PY  test_integration.py"
@@ -76,5 +94,5 @@ core-tests:
 	@python3 test_core.py $(if $(QUICK),--quick,)
 
 clean:
-	@rm -f test_unit test_unit_io test_unit_net
+	@rm -f test_unit test_unit_io test_unit_net test_unit_sandbox test_unit_sandbox_plain
 	@echo "  ✔  Cleaned"

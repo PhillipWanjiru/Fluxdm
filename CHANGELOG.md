@@ -167,6 +167,15 @@ contain incompatible changes; they are listed under **Changed** or **Removed** a
   `tests/check_binary.sh` reads eight properties back from the built file, the test runner and CI run it, and
   `tests/test_check_binary.sh` builds a small program with one property removed at a time to show that the check
   notices each of them.
+- **The core refuses new privileges and the system calls a downloader never makes.** It sets `no_new_privs` and
+  installs a seccomp filter before it reads anything from outside (`core/src/sandbox.c`): no `execve`, no
+  `ptrace`, no namespaces or mounts, no kernel modules, `bpf` or `io_uring`, no terminal injection, and sockets
+  only of the families it uses; a call through another architecture's table ends the process. Anything else is
+  allowed, so a new libc or kernel cannot break the core, and a refused call fails with `EPERM` instead of
+  killing it. `--no-seccomp` or `FLUXDM_NO_SECCOMP=1` turns the filter off. A new unit suite (159 checks, built
+  with and without the sanitizers) states each refused call apart from the source, and `tests/mutation_sandbox.py`
+  breaks the filter 16 ways to show that it notices; the behaviour suite checks every thread of the running core
+  and makes three of the refused calls from inside a download worker.
 
 ## [0.1.0] - 2026-10-28
 
