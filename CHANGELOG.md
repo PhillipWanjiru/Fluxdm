@@ -123,6 +123,21 @@ contain incompatible changes; they are listed under **Changed** or **Removed** a
   sent one ends with a range error instead of writing what it was given. A bad value used to fail the whole
   response head as a parse error. An asterisk for the length now means "not known" explicitly, and not "0 bytes".
   Fifteen unit checks and one behaviour check fail on the old core.
+- **A download that does not fit on the disk no longer fills it.** On ext4 and some other file systems
+  `fallocate(2)` takes the extents it can find before it finds that there are too few, and keeps them when it
+  fails. The core left them where they were, so a file a little bigger than the free space was refused and the
+  disk stayed full, with an empty file at the destination, until the failed download was cancelled. On a file
+  system without `fallocate` (FAT, NFS before 4.2, many FUSE mounts) the core sizes the file with `ftruncate`,
+  which reserves nothing, so a file that could never fit was accepted and the download ran until the disk was
+  full. The core now compares the file's size with the free space before it asks for any, and refuses a file that
+  cannot fit at once, saying how big it is and how much is free. When the file cannot be sized for any reason,
+  whatever was taken is given back and the file is removed, and cancelling the failed download later no longer
+  deletes a file somebody has put at that path in the meantime. A file system that reports no capacity, or cannot
+  say, is not refused on that account. A size limit on the file-system-without-`fallocate` path now says "too
+  large for this file system", as it does on the other. Found by the test for this change: against the old core a
+  256 MiB allocation was left behind with an empty file at the destination. It runs through a preloaded shim
+  (`tests/shim_disk.c`) that makes `fallocate` and `fstatvfs` answer the way those file systems do; of its 25
+  checks, 11 fail on the old core, and 10 deliberate breakages of the fix are each caught.
 
 ### Security
 

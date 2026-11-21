@@ -13,7 +13,7 @@ bandwidth limits, pause / resume (also while probing),
 cancel cleanup, checksums, resume after SIGKILL / SIGTERM / shutdown (including
 a changed remote file), duplicate detection, failure paths, concurrency, IPC
 robustness (garbage, oversized frames, slow readers, client limits), disk
-errors, the sandbox (no_new_privs and the system call filter, seen from outside and from inside a worker
+errors and disk space, the sandbox (no_new_privs and the system call filter, seen from outside and from inside a worker
 thread), and fd / thread leaks.
 """
 import errno
@@ -132,6 +132,26 @@ def fresh_core(**kw):
 
 # ═══ Identity ═════════════════════════════════════════════════════════════════
 PROJECT = Path(__file__).resolve().parent.parent
+
+
+def build_shim(name):
+    """Compile tests/<name>.c into a library that can be preloaded into a core. None without a C compiler."""
+    cc = shutil.which("gcc") or shutil.which("cc")
+    if not cc:
+        return None
+    lib = ROOT / f"{name}.so"
+    done = subprocess.run([cc, "-shared", "-fPIC", "-O1", "-o", str(lib), str(PROJECT / "tests" / f"{name}.c"), "-ldl", "-lpthread"],
+                          capture_output=True)
+    return lib if done.returncode == 0 else None
+
+
+def shim_env(extra=None):
+    """The environment for a core with a shim preloaded. A sanitizer build checks that its runtime is the first library
+    loaded and has to be told that a preloaded one is fine."""
+    asan = os.environ.get("ASAN_OPTIONS", "")
+    env = {"ASAN_OPTIONS": (asan + ":" if asan else "") + "verify_asan_link_order=0"}
+    env.update(extra or {})
+    return env
 
 
 def project_version():
@@ -935,6 +955,162 @@ def test_disk_errors():
     site.stop()
 
 
+# ═══ Disk space ═══════════════════════════════════════════════════════════════
+def test_disk_space():
+    info("Disk space: a file that cannot fit is refused before anything is downloaded, and nothing is left behind")
+    shim = build_shim("shim_disk")
+    if shim is None:
+        warn("no C compiler: the cases that need a file system without fallocate are skipped")
+        return
+
+    # A file a gigabyte bigger than the disk can take. It is sparse, so it costs nothing here, whatever its size.
+    need = (shutil.disk_usage(OUT).free + (1 << 30) + 4095) & ~4095
+    hole = SRV / "hole.bin"
+    have_hole = need <= (8 << 40)
+    if have_hole:
+        try:
+            with open(hole, "wb") as f:
+                f.truncate(need)
+        except OSError:
+            have_hole = False
+    if not have_hole:
+        warn("cannot make a sparse file bigger than the free space here: the 'does not fit' cases are skipped")
+
+    def leftovers(dest):
+        return sorted(p.name for p in OUT.iterdir() if p.name.startswith(dest.name))
+
+    def start(path, env, wait=20):
+        """START a download on a core with the shim in it. res is the refusal ("error", dict(code, msg)) if there was
+        one within `wait` seconds, else None. The server stalls each connection after 64 KiB, so a core that goes on
+        after all neither finishes nor fills the disk."""
+        site = Site(SRV)
+        site.hold(path, after=64 * 1024, chunk=32768)
+        core = fresh_core(preload=str(shim), env=shim_env(env))
+        c = core.connect()
+        dl, dest = nid(), outpath("hole")
+        t0 = time.time()
+        typ, pl = c.start(dl, site.url(path), dest, segments=4)
+        if typ == RSP_ERROR:
+            code, msg = parse_error(pl)
+            res = ("error", dict(code=code, msg=msg))
+        else:
+            res = c.wait_terminal(dl, wait)
+        return core, c, site, dl, dest, res, time.time() - t0
+
+    def holds_output(core):
+        """What the core still has open under the output directory (a removed file shows as "... (deleted)")."""
+        held = []
+        for fd in os.listdir(f"/proc/{core.pid}/fd"):
+            try:
+                target = os.readlink(f"/proc/{core.pid}/fd/{fd}")
+            except OSError:
+                continue
+            if target.startswith(str(OUT)):
+                held.append(target)
+        return held
+
+    def stop(core, c, site):
+        site.release.set()
+        c.close()
+        core.stop()
+        site.stop()
+
+    def refused_whole(label, path, env, size):
+        core, c, site, dl, dest, res, took = start(path, env)
+        try:
+            expect(res is not None and res[0] == "error" and res[1]["code"] == ERR["DISK"],
+                   f"{label}: refused with a DISK error", res)
+            msg = res[1]["msg"] if res and res[0] == "error" else ""
+            expect(str(size) in msg, f"{label}: the message says how big the file is", msg)
+            expect(took < 15, f"{label}: ... at once ({took:.1f}s), not after the disk filled")
+            expect(site.sent_bytes(path) < (1 << 20), f"{label}: ... before the server sent the file", site.sent_bytes(path))
+            expect(leftovers(dest) == [], f"{label}: no empty or partial file is left at the destination", leftovers(dest))
+            expect(holds_output(core) == [], f"{label}: ... and the core holds no descriptor to it", holds_output(core))
+            expect(core.alive(), f"{label}: the core is still running")
+
+            # The path is nobody's now. If something else is put there, cancelling the failed download must not delete it.
+            dest.write_text("kept")
+            c.cancel(dl)
+            time.sleep(0.2)
+            expect(dest.exists() and dest.read_text() == "kept",
+                   f"{label}: cancelling the failed download leaves a file that was put at its path since")
+            return msg
+        finally:
+            stop(core, c, site)
+
+    if have_hole:
+        msg = refused_whole("no fallocate, no room", "/hole.bin", {"FLUXSHIM_FALLOCATE": "unsupported"}, need)
+        expect("free space" in msg, "no fallocate, no room: the message is about free space", msg)
+
+        # A file system that reports no capacity (some FUSE and phone mounts), or cannot say, has not said it is full.
+        for how, what in (("zero", "capacity reported as zero"), ("error", "capacity not available")):
+            core, c, site, dl, dest, res, took = start("/hole.bin", {"FLUXSHIM_FALLOCATE": "unsupported", "FLUXSHIM_STATVFS": how}, wait=2)
+            try:
+                expect(res is None, f"{what}: the download is accepted, not refused", res)
+                expect(c.wait_done(dl, 32 * 1024, 20), f"{what}: ... and starts to download")
+                c.cancel(dl)
+                for _ in range(100):
+                    if not dest.exists():
+                        break
+                    time.sleep(0.05)
+                expect(not dest.exists(), f"{what}: cancelling it removes the sparse file", leftovers(dest))
+            finally:
+                stop(core, c, site)
+        hole.unlink()
+
+    # The space is there when the core looks and gone when it asks for it (another writer, a quota): fallocate takes
+    # part of it and fails. Whatever it took has to be given back, and the empty file has to go.
+    part = SRV / "part.bin"
+    with open(part, "wb") as f:
+        f.truncate(300 << 20)
+    before = shutil.disk_usage(OUT).free
+    if before > (2 << 30):
+        core, c, site, dl, dest, res, took = start("/part.bin", {"FLUXSHIM_FALLOCATE": "partial"})
+        try:
+            expect(res is not None and res[0] == "error" and res[1]["code"] == ERR["DISK"],
+                   "fallocate fails after taking 256 MiB: refused with a DISK error", res)
+            expect(leftovers(dest) == [], "... and no file is left at the destination", leftovers(dest))
+            expect(holds_output(core) == [], "... and the core holds no descriptor to it", holds_output(core))
+            time.sleep(0.3)
+            lost = before - shutil.disk_usage(OUT).free
+            expect(lost < (64 << 20), f"... and the 256 MiB it took are free again (the disk lost {lost >> 20} MiB)", lost)
+            expect(core.alive(), "... and the core is still running")
+        finally:
+            stop(core, c, site)
+    else:
+        warn("less than 2 GiB free: the case where fallocate takes space and fails is skipped")
+    part.unlink()
+
+    # Room is not the problem: the same file system without fallocate still serves a download that fits.
+    mkfile("space_ok.bin", 3 << 20)
+    core = fresh_core(preload=str(shim), env=shim_env({"FLUXSHIM_FALLOCATE": "unsupported"}))
+    c = core.connect()
+    site = Site(SRV)
+    dl, res, dest = fetch(c, site, "/space_ok.bin", segments=4)
+    verify("no fallocate, room enough: the download completes with the right bytes", c, dl, res, dest, "space_ok.bin")
+    expect(dest.stat().st_size == 3 << 20, "no fallocate, room enough: the file has its full size", dest.stat().st_size)
+    c.close()
+    core.stop()
+    site.stop()
+
+    # Sizing the file fails for another reason: too large for the file system (here RLIMIT_FSIZE, SIGXFSZ ignored).
+    def limits():
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (300 * 1024, 300 * 1024))
+    mkfile("disk.bin", 1 << 20)
+    core = fresh_core(preload=str(shim), env=shim_env({"FLUXSHIM_FALLOCATE": "unsupported"}), preexec=limits)
+    c = core.connect()
+    site = Site(SRV)
+    dl, res, dest = fetch(c, site, "/disk.bin", segments=2, timeout=30)
+    expect(res and res[0] == "error" and res[1]["code"] == ERR["DISK"], "no fallocate, a size limit: DISK error", res)
+    expect(res and "too large for this file system" in res[1].get("msg", ""),
+           "... and the message says the file is too large, as it does when fallocate reports it", res)
+    expect(not dest.exists(), "... and nothing is left at the destination", leftovers(dest))
+    c.close()
+    core.stop()
+    site.stop()
+
+
 # ═══ Sandbox ══════════════════════════════════════════════════════════════════
 def _thread_states(pid):
     """{tid: {"Seccomp": n, "NoNewPrivs": n}} for every thread of a running process."""
@@ -958,25 +1134,19 @@ def test_sandbox():
     expect("--no-seccomp" in help_text and "FLUXDM_NO_SECCOMP" in help_text, "--help documents --no-seccomp and its variable")
 
     # A probe preloaded into the core that makes calls a sandboxed core must not be able to make, from a worker thread.
-    cc = shutil.which("gcc") or shutil.which("cc")
-    shim = ROOT / "shim_probe.so"
-    built = bool(cc) and subprocess.run(
-        [cc, "-shared", "-fPIC", "-O1", "-o", str(shim), str(PROJECT / "tests" / "shim_probe.c"), "-ldl", "-lpthread"],
-        capture_output=True).returncode == 0
+    shim = build_shim("shim_probe")
+    built = shim is not None
     if not built:
         warn("no C compiler: the probe that calls exec, unshare and socket from the core's own threads is skipped")
 
     size = 4 << 20
     mkfile("sb.bin", size)
-    asan = os.environ.get("ASAN_OPTIONS", "")
 
     def variant(label, filtered, args=(), env=None):
         site = Site(SRV)
         site.hold("/sb.bin", after=128 * 1024, chunk=32768)
         probe_out = ROOT / f"probe_{nid()}.txt"
-        e = {"FLUXSHIM_OUT": str(probe_out),
-             "ASAN_OPTIONS": (asan + ":" if asan else "") + "verify_asan_link_order=0"}   # a preloaded library is fine
-        e.update(env or {})
+        e = shim_env({"FLUXSHIM_OUT": str(probe_out), **(env or {})})
         core = fresh_core(args=list(args), env=e, preload=str(shim) if built else None)
         try:
             if filtered and re.search(r"cannot install the system call filter|no system call filter", core.log_text()):
@@ -1714,7 +1884,7 @@ def test_throughput():
 TESTS = [
     test_identity, test_sizes_and_segments, test_empty_file, test_server_flavours, test_url_forms, test_redirects,
     test_content_range_lies, test_basic_auth, test_checksums, test_failure_paths, test_retry_policies, test_retry_budget, test_rate_limits,
-    test_rate_limit_patience, test_rate_limit_queue, test_disk_errors, test_sandbox,
+    test_rate_limit_patience, test_rate_limit_queue, test_disk_errors, test_disk_space, test_sandbox,
     test_pause_resume, test_pause_resume_storm, test_cancel_cleanup, test_interruptible_probe,
     test_bandwidth_limits, test_duplicates_and_ids, test_resume_after_shutdown, test_resume_after_sigterm,
     test_resume_after_sigkill, test_resume_validation, test_resume_credentials, test_second_instance, test_concurrent_downloads,

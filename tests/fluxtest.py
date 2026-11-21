@@ -417,8 +417,9 @@ def find_core():
 class Core:
     """A private fluxdm-core instance on its own socket."""
 
-    def __init__(self, binary=None, args=(), env=None, log_level=1, preload=None):
+    def __init__(self, binary=None, args=(), env=None, log_level=1, preload=None, preexec=None):
         self.binary = str(binary or find_core())
+        self.preexec = preexec                  # run in the child before exec: resource limits, say
         self.dir = Path(tempfile.mkdtemp(prefix="fx", dir="/tmp"))     # short: sun_path is 108 bytes
         self.sock_path = str(self.dir / "core.sock")
         self.log_path = self.dir / "core.log"
@@ -445,7 +446,7 @@ class Core:
         self.log = open(self.log_path, "ab")
         self.proc = subprocess.Popen(
             [self.binary, "--sock", self.sock_path, "--log", str(self.log_level)] + self.args,
-            stdout=self.log, stderr=self.log, env=self.env)
+            stdout=self.log, stderr=self.log, env=self.env, preexec_fn=self.preexec)
         for _ in range(200):
             if self.proc.poll() is not None:
                 return False

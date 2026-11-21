@@ -125,9 +125,14 @@ allows rather than failed (see [RATE_LIMITING.md](RATE_LIMITING.md)). When the s
 and answers `200`, the probe's connection is adopted by a single segment, so the body that was
 already in flight is not thrown away.
 
-**Prepare.** Decide whether the partial file on disk can be resumed (2.5), open the output, reserve
-its full size with `fallocate(2)` (so a full disk fails at the start, and the file stays contiguous),
-and lay out the segments (2.3).
+**Prepare.** Decide whether the partial file on disk can be resumed (2.5), open the output, compare
+its size with the free space, reserve the whole size with `fallocate(2)` (so a file that cannot fit is
+refused at the start, and the file stays contiguous), and lay out the segments (2.3). The free space is
+looked at first because `fallocate` on ext4 and others takes the extents it can find before it finds
+there are too few, and keeps them when it fails, and because a file system without `fallocate` (FAT, NFS
+before 4.2, many FUSE mounts) gets a sparse file from `ftruncate`, which reserves nothing. A file system
+that reports no capacity is not refused. When the file cannot be sized, the output file is truncated,
+closed and removed, so the destination is as it was and the space is free again.
 
 **Run.** Drive the segments from one `epoll` loop. Every `FLUX_PROGRESS_INTERVAL_MS` = 250 ms emit a
 progress event and take a speed sample. Every `FLUX_RESUME_SAVE_MS` = 3 s write a checkpoint.
@@ -451,7 +456,7 @@ it is tested against a stand-in (`npm run test:electron`). The page is treated a
 | Daemon restarts | A running core is adopted and downloads continue without interruption. |
 | Power loss mid-download | Up to 3 s of per-segment progress is repeated on the next run; the file is not corrupted, because all writes are positional into a pre-allocated file. |
 | Remote file changes while paused | The validator no longer matches: the download starts over and the log says why. |
-| Disk too small | `fallocate` fails at the start with a disk-space error, before any bytes are fetched. |
+| Disk too small | The download is refused at the start with a disk-space error, before any bytes are fetched, saying how big the file is and how much is free. The free space is compared first and `fallocate` is the second check (a quota, another writer); either way the file and whatever `fallocate` took are removed. A file system without `fallocate` has only the first check, so several large downloads at once can still fill it; the writes then fail with a disk-space error and each download keeps what it has written. |
 | Server answers `429` / `503` | Handled by the host gate: connections are cut to what the server tolerates, `Retry-After` is honoured, and the download waits within its patience ([RATE_LIMITING.md](RATE_LIMITING.md)). |
 | Server ignores `Range` | One segment adopts the probe's connection and streams the whole body. |
 | A client stops reading events | Progress frames are dropped above 256 KiB queued; the client is disconnected above 8 MiB. Other clients and all downloads are unaffected. |

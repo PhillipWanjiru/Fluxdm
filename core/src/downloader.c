@@ -43,6 +43,7 @@
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 /* ── Tunables ─────────────────────────────────────────────────────────────── */
@@ -850,31 +851,70 @@ static int open_data_file(flux_download_t *dl, int fresh) {
     return 0;
 }
 
+/* How many bytes a new file can still grow by on the file system `fd` is on: what an unprivileged user may use
+ * (f_bavail), in the unit the file system counts in. UINT64_MAX when the file system does not say: some FUSE, network
+ * and phone mounts answer with every count zero, and a mount that reports no capacity has not reported being full. */
+static uint64_t fs_free_bytes(int fd) {
+    struct statvfs sv;
+    if (fstatvfs(fd, &sv) != 0 || sv.f_blocks == 0) return UINT64_MAX;
+    uint64_t unit = sv.f_frsize ? sv.f_frsize : sv.f_bsize, bytes;
+    if (unit == 0 || __builtin_mul_overflow((uint64_t)sv.f_bavail, unit, &bytes)) return UINT64_MAX;
+    return bytes;
+}
+
+/* The error for an output file that could not be given its size; `e` is the errno of the call that refused. */
+static int size_failed(int e, uint64_t size) {
+    if (e == ENOSPC || e == EDQUOT)
+        flux_set_error(FLUX_ERR_DISK_SPACE, "not enough disk space for %llu bytes", (unsigned long long)size);
+    else if (e == EFBIG)
+        flux_set_error(FLUX_ERR_DISK_WRITE, "a file of %llu bytes is too large for this file system",
+                       (unsigned long long)size);
+    else
+        flux_set_error(FLUX_ERR_DISK_WRITE, "cannot size the output file: %s", strerror(e));
+    return -1;
+}
+
 /* Reserve the whole file up front: fails early and cleanly when the disk is too
  * small, and keeps the file contiguous. Uses fallocate(2) directly — glibc's
  * posix_fallocate() silently falls back to writing zeros block by block on
- * file systems without support, which can take minutes for a large file. */
+ * file systems without support, which can take minutes for a large file.
+ *
+ * Looks at the free space first, for two reasons. Where fallocate(2) is not available the sparse file below
+ * promises the space without reserving any of it, so nothing else would say no until the disk filled, hours into the
+ * download. And on ext4 and others, fallocate(2) takes the extents it can find before it finds there are no more,
+ * and keeps them when it fails: asking for more than there is leaves the disk full. */
 static int preallocate(int fd, uint64_t size) {
     if (size == 0) return 0;
+
+    uint64_t room = fs_free_bytes(fd);
+    if (size > room) {
+        flux_set_error(FLUX_ERR_DISK_SPACE, "not enough free space: the file needs %llu bytes and %llu are free",
+                       (unsigned long long)size, (unsigned long long)room);
+        return -1;
+    }
+
     if (fallocate(fd, 0, 0, (off_t)size) == 0) return 0;
 
     int e = errno;
-    if (e == ENOSPC || e == EDQUOT) {
-        flux_set_error(FLUX_ERR_DISK_SPACE, "not enough disk space for %llu bytes", (unsigned long long)size);
-        return -1;
-    }
-    if (e == EFBIG) {
-        flux_set_error(FLUX_ERR_DISK_WRITE, "a file of %llu bytes is too large for this file system",
-                       (unsigned long long)size);
-        return -1;
-    }
+    if (e == ENOSPC || e == EDQUOT || e == EFBIG) return size_failed(e, size);
+
     /* EOPNOTSUPP / ENOSYS / EINVAL / EPERM: no native preallocation here. A
      * sparse file of the right size is just as usable. */
-    if (ftruncate(fd, (off_t)size) < 0) {
-        flux_set_error(FLUX_ERR_DISK_WRITE, "cannot size the output file: %s", strerror(errno));
-        return -1;
-    }
+    if (ftruncate(fd, (off_t)size) < 0) return size_failed(errno, size);
     return 0;
+}
+
+/* The output file was created for this download and nothing has been written to it: give it up. The truncation
+ * releases whatever a failed fallocate(2) kept even if the unlink were to fail, and owns_file is cleared so that
+ * cancelling the failed download later cannot delete a file that somebody else has since put at the same path. */
+static void discard_output(flux_download_t *dl) {
+    if (dl->file_fd >= 0) {
+        if (ftruncate(dl->file_fd, 0) != 0) { /* the unlink below still releases the blocks */ }
+        close(dl->file_fd);
+        dl->file_fd = -1;
+    }
+    if (dl->owns_file) unlink(dl->file_path);
+    dl->owns_file = 0;
 }
 
 /* Length of `url` up to (not including) its query or fragment. */
@@ -937,6 +977,34 @@ static int add_segment(flux_download_t *dl, unsigned index, uint64_t start, uint
     return 0;
 }
 
+/* A download that starts from nothing: give the output file its size, then cut it into segments. On failure the
+ * caller discards the file, which has nothing in it. */
+static int layout_fresh(flux_download_t *dl, uint64_t total, unsigned *segs_used) {
+    if (preallocate(dl->file_fd, total) < 0) return -1;
+    ASTORE(&dl->downloaded_bytes, 0);
+
+    unsigned n = dl->want_segs ? dl->want_segs : DEFAULT_SEGMENTS;
+    if (!dl->accept_ranges || total == 0) {
+        n = 1;
+    } else {
+        uint64_t by_size = total / FLUX_MIN_SEGMENT_BYTES;
+        if (by_size < 1) by_size = 1;
+        if (n > by_size) n = (unsigned)by_size;
+    }
+    if (n > FLUX_DL_MAX_SEGMENTS) n = FLUX_DL_MAX_SEGMENTS;
+
+    uint64_t chunk = n > 1 ? total / n : total;
+    if (n > 1 && chunk >= ALIGN_SEG) chunk &= ~(uint64_t)(ALIGN_SEG - 1u);
+
+    for (unsigned i = 0; i < n; i++) {
+        uint64_t start = (uint64_t)i * chunk;
+        uint64_t end   = i + 1 == n ? (total ? total - 1u : UINT64_MAX) : start + chunk - 1u;
+        if (add_segment(dl, i, start, end, 0) < 0) return -1;
+    }
+    *segs_used = n;
+    return 0;
+}
+
 /* Everything between "we know what the file is" and "start downloading":
  * resume decision, output file, pre-allocation, segment layout. */
 static int dl_prepare(flux_download_t *dl) {
@@ -978,28 +1046,7 @@ static int dl_prepare(flux_download_t *dl) {
     if (segs_used == 0) {
         remove_resume_files(dl);
         if (open_data_file(dl, 1) < 0) return -1;
-        if (preallocate(dl->file_fd, total) < 0) return -1;
-        ASTORE(&dl->downloaded_bytes, 0);
-
-        unsigned n = dl->want_segs ? dl->want_segs : DEFAULT_SEGMENTS;
-        if (!dl->accept_ranges || total == 0) {
-            n = 1;
-        } else {
-            uint64_t by_size = total / FLUX_MIN_SEGMENT_BYTES;
-            if (by_size < 1) by_size = 1;
-            if (n > by_size) n = (unsigned)by_size;
-        }
-        if (n > FLUX_DL_MAX_SEGMENTS) n = FLUX_DL_MAX_SEGMENTS;
-
-        uint64_t chunk = n > 1 ? total / n : total;
-        if (n > 1 && chunk >= ALIGN_SEG) chunk &= ~(uint64_t)(ALIGN_SEG - 1u);
-
-        for (unsigned i = 0; i < n; i++) {
-            uint64_t start = (uint64_t)i * chunk;
-            uint64_t end   = i + 1 == n ? (total ? total - 1u : UINT64_MAX) : start + chunk - 1u;
-            if (add_segment(dl, i, start, end, 0) < 0) return -1;
-        }
-        segs_used = n;
+        if (layout_fresh(dl, total, &segs_used) < 0) { discard_output(dl); return -1; }   /* the error is set */
     }
 
     ASTORE(&dl->num_segs, (uint8_t)segs_used);
