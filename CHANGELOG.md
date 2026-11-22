@@ -38,6 +38,8 @@ contain incompatible changes; they are listed under **Changed** or **Removed** a
   exists, how it was checked, what was fixed and what is left; the plan for the hardening, refactoring and
   optimisation pass that follows the last phase; seven decisions for the maintainer; and a register of 48 open
   items, each with a class and a size. The defects the audit fixed are listed under **Fixed**.
+- `fluxdm-core --max-downloads <n>`, 1 to 4096 (default 256): the most downloads that may be starting or running
+  at once. See **Security**.
 
 ### Changed
 
@@ -138,6 +140,11 @@ contain incompatible changes; they are listed under **Changed** or **Removed** a
   256 MiB allocation was left behind with an empty file at the destination. It runs through a preloaded shim
   (`tests/shim_disk.c`) that makes `fallocate` and `fstatvfs` answer the way those file systems do; of its 25
   checks, 11 fail on the old core, and 10 deliberate breakages of the fix are each caught.
+- **A refused `START` no longer takes the download it names out of the core's list.** Starting an id again
+  replaces the finished, failed or paused entry that has it, and the core removed that entry before it checked
+  the destination, so a `START` that was then refused (because another download uses the same file) made a paused
+  download vanish from the core's list, though its files stayed. Every check now comes first. The behaviour
+  suite has a check for it that fails on the old order.
 
 ### Security
 
@@ -191,6 +198,14 @@ contain incompatible changes; they are listed under **Changed** or **Removed** a
   with and without the sanitizers) states each refused call apart from the source, and `tests/mutation_sandbox.py`
   breaks the filter 16 ways to show that it notices; the behaviour suite checks every thread of the running core
   and makes three of the refused calls from inside a download worker.
+- **The core limits how many downloads run at once.** Each running download holds a thread and up to 64 sockets
+  and their buffers, and nothing bounded how many a client could start: a loop in a client was enough to use up
+  the memory or the descriptors of the machine. The core now refuses a `START` or `RESUME` that would make more
+  than 256 running at once (`--max-downloads <n>` changes that, 1 to 4096) with an error that names the limit, and
+  changes nothing else; paused, finished and failed downloads do not count. The daemon's own queue keeps to 4 by
+  default, so only a client that does not use it can reach the limit. The new behaviour test (34 checks) catches
+  nine of ten deliberate breakages of the logic; the tenth only changes an internal error code that the protocol
+  does not carry.
 
 ## [0.1.0] - 2026-10-28
 

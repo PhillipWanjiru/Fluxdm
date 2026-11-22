@@ -53,6 +53,7 @@ typedef enum {
     FLUX_ERR_DUPLICATE   = 51,
     FLUX_ERR_NOT_FOUND_  = 52,
     FLUX_ERR_CHECKSUM_   = 53,
+    FLUX_ERR_LIMIT       = 54,   /* too many downloads running at once */
 
     /* IPC */
     FLUX_ERR_IPC_BIND    = 60,

@@ -198,7 +198,7 @@ Carried in `flux_rsp_error_t.code`. The core's finer-grained internal codes are 
 | 8 | `SERVER` | HTTP 5xx and other unexpected statuses, after retries (and, for 429 / 503, after the patience ran out) |
 | 9 | `RANGE` | HTTP 416, a range request answered wrongly, or the remote file changed size |
 | 10 | `CHECKSUM` | The downloaded file does not match the supplied digest |
-| 99 | `INTERNAL` | Malformed command payload, unknown command, duplicate or reserved id, wrong state for the command, out of memory |
+| 99 | `INTERNAL` | Malformed command payload, unknown command, duplicate or reserved id, wrong state for the command, too many downloads running at once, out of memory |
 
 ## Ordering and delivery guarantees
 
@@ -224,6 +224,7 @@ Carried in `flux_rsp_error_t.code`. The core's finer-grained internal codes are 
 |---|---|---|---|
 | Payload size | 1 MiB | `FLUX_MAX_PAYLOAD` | Client disconnected |
 | Clients | 16 | `FLUX_IPC_MAX_CLIENTS` | New connection closed |
+| Downloads running at once | 256 | `FLUX_ACTIVE_DEFAULT` (`--max-downloads`, at most `FLUX_ACTIVE_CEILING` = 4096) | `START` and `RESUME` answered with `ERROR` / `INTERNAL` |
 | Queued output per client, soft | 256 KiB | `FLUX_IPC_OUT_SOFT` | `PROGRESS` frames are dropped |
 | Queued output per client, hard | 8 MiB | `FLUX_IPC_OUT_HARD` | Client disconnected |
 | URL | < 4096 bytes | `FLUX_MAX_URL` | `ERROR` / `INVALID_URL` |

@@ -1111,6 +1111,111 @@ def test_disk_space():
     site.stop()
 
 
+# ═══ Limit on running downloads ═══════════════════════════════════════════════
+def test_download_limit():
+    info("Limit on running downloads (--max-downloads): the one past the limit is refused, and nothing else changes")
+
+    # The switch: bad values are refused up front, and --help says what it does.
+    core = Core()
+    for bad in ("0", "4097", "-1", "abc", ""):
+        r = subprocess.run([core.binary, "--max-downloads", bad], capture_output=True, timeout=10)
+        expect(r.returncode == 2 and b"max-downloads" in r.stderr, f"--max-downloads {bad!r} is rejected (exit code {r.returncode})")
+    r = subprocess.run([core.binary, "--max-downloads"], capture_output=True, timeout=10)
+    expect(r.returncode == 2 and b"max-downloads" in r.stderr, f"--max-downloads without a value is rejected (exit code {r.returncode})")
+    help_text = subprocess.run([core.binary, "--help"], capture_output=True, text=True).stdout
+    expect("--max-downloads" in help_text and "256" in help_text, "--help documents --max-downloads and its default")
+    shutil.rmtree(core.dir, ignore_errors=True)
+
+    mkfile("lim.bin", 2 << 20)
+    site = Site(SRV)
+    site.hold("/lim.bin", after=64 * 1024, chunk=32768)                # every download below stalls after 64 KiB
+    core = fresh_core(args=["--max-downloads", "3"])
+    c = core.connect()
+    try:
+        ids = [nid() for _ in range(3)]
+        dests = [outpath("lim") for _ in ids]
+        for k, (i, d) in enumerate(zip(ids, dests), 1):
+            expect(c.start_ok(i, site.url("/lim.bin"), d, segments=2), f"limit 3: download {k} is accepted")
+        for k, i in enumerate(ids, 1):
+            expect(c.wait_done(i, 32 * 1024, 20), f"limit 3: download {k} is moving data")
+        expect("download limit: 3 running at once" in core.log_text(), "the log says that a limit was set")
+
+        extra = nid()
+        typ, pl = c.start(extra, site.url("/lim.bin"), outpath("lim"), segments=2)
+        code, msg = parse_error(pl) if typ == RSP_ERROR else (None, "")
+        expect(typ == RSP_ERROR and code == ERR["INTERNAL"] and "too many downloads" in msg and "limit is 3" in msg,
+               "a fourth is refused with a message that names the limit", (typ, code, msg))
+        st = c.status(extra)
+        expect(isinstance(st, tuple) and st[0] == ERR["NOT_FOUND"], "...and it was not registered", st)
+        states = [c.status(i) for i in ids]
+        expect(all(isinstance(x, dict) and x["status"] in (ST["CONNECTING"], ST["DOWNLOADING"]) for x in states),
+               "...and the three go on running", states)
+        expect(core.alive(), "...and the core is fine")
+
+        # A paused download holds no worker, so it does not count.
+        expect(c.pause(ids[0]) is True, "pausing one is accepted")
+        st = c.wait_status(ids[0], ST["PAUSED"], 10)
+        expect(isinstance(st, dict) and st["status"] == ST["PAUSED"], "...and it is paused", st)
+        expect(c.start_ok(extra, site.url("/lim.bin"), outpath("lim"), segments=2), "with one paused, a fourth is accepted")
+
+        # Resuming it now would make a fourth running download.
+        r = c.resume(ids[0])
+        expect(isinstance(r, tuple) and r[0] == ERR["INTERNAL"] and "too many downloads" in r[1],
+               "resuming the paused one past the limit is refused", r)
+        st = c.status(ids[0])
+        expect(isinstance(st, dict) and st["status"] == ST["PAUSED"], "...and it stays paused", st)
+
+        # A START that is refused must not take anything away: the paused download's id is its own entry.
+        typ, pl = c.start(ids[0], site.url("/lim.bin"), dests[0], segments=2)
+        expect(typ == RSP_ERROR and "too many downloads" in parse_error(pl)[1],
+               "starting the paused download's id again, past the limit, is refused", (typ, parse_error(pl) if typ == RSP_ERROR else None))
+        st = c.status(ids[0])
+        expect(isinstance(st, dict) and st["status"] == ST["PAUSED"], "...and its paused entry is still there", st)
+
+        # A slot freed by a cancel is a slot.
+        expect(c.cancel(extra) is True, "cancelling a running download is accepted")
+        expect(c.resume(ids[0]) is True, "...and now the paused one can be resumed")
+        st = c.status(ids[0])
+        expect(isinstance(st, dict) and st["status"] in (ST["CONNECTING"], ST["DOWNLOADING"]), "...and it runs", st)
+    finally:
+        site.release.set()
+        c.close()
+        core.stop()
+        site.stop()
+
+    # Downloads that finished or failed hold no worker either: one at a time never reaches a limit of 1.
+    mkfile("lim_small.bin", 300_000)
+    site = Site(SRV)
+    core = fresh_core(args=["--max-downloads", "1"])
+    c = core.connect()
+    try:
+        for k in range(1, 4):
+            dl, res, dest = fetch(c, site, "/lim_small.bin", segments=1)
+            verify(f"limit 1: download {k} of 3, one after another, completes", c, dl, res, dest, "lim_small.bin")
+        dl, res, dest = fetch(c, site, "/missing.bin", segments=1)
+        expect(res and res[0] == "error" and res[1]["code"] == ERR["NOT_FOUND"], "limit 1: a download that fails (404) is reported", res)
+        dl, res, dest = fetch(c, site, "/lim_small.bin", segments=1)
+        verify("limit 1: ...and the next one after it completes", c, dl, res, dest, "lim_small.bin")
+    finally:
+        c.close()
+        core.stop()
+        site.stop()
+
+    # Without the switch the limit is high enough not to be noticed: twenty stalled downloads are all accepted.
+    site = Site(SRV)
+    site.hold("/lim.bin", after=64 * 1024, chunk=32768)
+    core = fresh_core()
+    c = core.connect()
+    try:
+        accepted = sum(1 for _ in range(20) if c.start_ok(nid(), site.url("/lim.bin"), outpath("lim"), segments=1))
+        expect(accepted == 20, f"default limit: twenty downloads at once are accepted ({accepted})")
+    finally:
+        site.release.set()
+        c.close()
+        core.stop()
+        site.stop()
+
+
 # ═══ Sandbox ══════════════════════════════════════════════════════════════════
 def _thread_states(pid):
     """{tid: {"Seccomp": n, "NoNewPrivs": n}} for every thread of a running process."""
@@ -1382,6 +1487,17 @@ def test_duplicates_and_ids():
     expect(typ == RSP_ERROR, "START with the id of a live download is rejected")
     typ, pl = c.start(nid(), site.url("/dup.bin"), dest)
     expect(typ == RSP_ERROR, "START onto the destination of a live download is rejected")
+
+    # A START that is refused takes nothing away: the paused download whose id it names stays in the registry.
+    other = nid()
+    c.start_ok(other, site.url("/dup.bin"), outpath(), segments=2)
+    c.wait_done(other, 64 * 1024, 20)
+    expect(c.pause(other) is True, "a second download is paused")
+    typ, pl = c.start(other, site.url("/dup.bin"), dest)
+    expect(typ == RSP_ERROR, "its id started again onto the destination of a live download is rejected")
+    st = c.status(other)
+    expect(isinstance(st, dict) and st["status"] == ST["PAUSED"], "...and the refused START leaves its paused entry where it was", st)
+    expect(c.cancel(other) is True, "cleanup of the second download")
     expect(c.cancel(dl) is True, "cleanup")
     site.release.set()
     site.set("/dup.bin")
@@ -1884,7 +2000,8 @@ def test_throughput():
 TESTS = [
     test_identity, test_sizes_and_segments, test_empty_file, test_server_flavours, test_url_forms, test_redirects,
     test_content_range_lies, test_basic_auth, test_checksums, test_failure_paths, test_retry_policies, test_retry_budget, test_rate_limits,
-    test_rate_limit_patience, test_rate_limit_queue, test_disk_errors, test_disk_space, test_sandbox,
+    test_rate_limit_patience, test_rate_limit_queue, test_disk_errors, test_disk_space, test_download_limit,
+    test_sandbox,
     test_pause_resume, test_pause_resume_storm, test_cancel_cleanup, test_interruptible_probe,
     test_bandwidth_limits, test_duplicates_and_ids, test_resume_after_shutdown, test_resume_after_sigterm,
     test_resume_after_sigkill, test_resume_validation, test_resume_credentials, test_second_instance, test_concurrent_downloads,

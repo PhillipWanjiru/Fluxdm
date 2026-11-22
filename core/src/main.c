@@ -5,7 +5,7 @@
  *
  * Usage:
  *   fluxdm-core [--sock <path>] [--limit <bytes_per_sec>] [--log <0|1|2>]
- *               [--patience <seconds>] [--no-seccomp]
+ *               [--patience <seconds>] [--max-downloads <n>] [--no-seccomp]
  */
 
 #include "../include/downloader.h"
@@ -73,6 +73,7 @@ typedef struct {
     const char *sock_path;       /* NULL = default           */
     int         patience_set;    /* --patience was given     */
     uint32_t    patience_ms;
+    int         max_downloads;   /* 0 = the default (FLUX_ACTIVE_DEFAULT) */
     int         seccomp;         /* install the system call filter (default) */
 } flux_args_t;
 
@@ -87,11 +88,13 @@ static void usage(FILE *out) {
         "  --patience <seconds>  How long a download keeps waiting for a server that answers\n"
         "                        429 / 503 while it serves none of our connections before\n"
         "                        it fails, 0 = fail at the first refusal (default 300)\n"
+        "  --max-downloads <n>   Most downloads that may be starting or running at once, 1 to %d\n"
+        "                        (default %d); a START or RESUME past it is refused\n"
         "  --no-seccomp          Do not install the system call filter that refuses exec, ptrace,\n"
         "                        namespaces, mounts, modules and the like (also FLUXDM_NO_SECCOMP=1).\n"
         "                        no_new_privs stays on either way\n"
         "  --version             Print the version and exit\n"
-        "  --help                Show this message\n", FLUXDM_VERSION);
+        "  --help                Show this message\n", FLUXDM_VERSION, FLUX_ACTIVE_CEILING, FLUX_ACTIVE_DEFAULT);
 }
 
 /* A plain decimal number: no sign, no blanks, no trailing junk, no empty string
@@ -133,6 +136,13 @@ static int parse_args(int argc, char **argv, flux_args_t *args) {
             }
             args->patience_set = 1;
             args->patience_ms  = (uint32_t)(v * 1000u);
+        } else if (strcmp(a, "--max-downloads") == 0 && has_value) {
+            unsigned long long v;
+            if (parse_uint(argv[++i], &v) < 0 || v < 1 || v > FLUX_ACTIVE_CEILING) {
+                fprintf(stderr, "fluxdm-core: bad --max-downloads value (1 to %d)\n", FLUX_ACTIVE_CEILING);
+                return -1;
+            }
+            args->max_downloads = (int)v;
         } else if (strcmp(a, "--sock") == 0 && has_value) {
             args->sock_path = argv[++i];
         } else if (strcmp(a, "--no-seccomp") == 0) {
@@ -198,6 +208,8 @@ int main(int argc, char **argv) {
         flux_bw_set_rate(&g_registry.global_bw, args.global_limit);
         flux_log(1, "global limit: %llu bytes/sec", (unsigned long long)args.global_limit);
     }
+    if (args.max_downloads > 0 && flux_registry_set_max_active(&g_registry, args.max_downloads) == 0)
+        flux_log(1, "download limit: %d running at once", args.max_downloads);
 
     if (flux_ipc_server_init(&g_ipc_server, &g_registry, sock_path) < 0) {
         fprintf(stderr, "[fluxdm-core] cannot start the IPC server: %s\n", flux_last_error_str());

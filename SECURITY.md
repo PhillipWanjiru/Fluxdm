@@ -81,6 +81,12 @@ time to fix the problem before you disclose it.
   line in its log. `tests/test_unit_sandbox.c` states every refused call on its own, apart from the source;
   `tests/mutation_sandbox.py` breaks the filter 16 ways to show that the suite notices; and the behaviour suite
   makes three of the calls from inside a download worker of the shipped binary, with and without the filter.
+- **The core limits what a client can make it hold.** At most 256 downloads run at once (`--max-downloads`, up to
+  4096): each one holds a thread and up to 64 sockets and their buffers, and a `START` or `RESUME` past the limit
+  is refused with a message that names it, so a client that loops cannot use up the machine's memory or
+  descriptors. A file is refused before the disk is asked for the space when it cannot fit (see
+  [ARCHITECTURE.md](docs/ARCHITECTURE.md)), and the other bounds are in the table of limits in
+  [IPC_PROTOCOL.md](docs/IPC_PROTOCOL.md#limits-and-back-pressure).
 - **A resume is refused when the remote file changed** (validator and size mismatch), so a partial
   file is never spliced with a different version of the file.
 - **The resume file is private and holds no password.** `<download>.fluxpart` is created mode `0600`, is

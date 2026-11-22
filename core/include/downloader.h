@@ -39,6 +39,8 @@
 #define FLUX_MIN_SEGMENT_BYTES    (256 * 1024)  /* don't split files below this    */
 #define FLUX_DL_RETAIN_MS         (10 * 60 * 1000) /* keep finished downloads queryable */
 #define FLUX_REG_BUCKETS          1024
+#define FLUX_ACTIVE_DEFAULT       256      /* downloads that may be starting or running at once          */
+#define FLUX_ACTIVE_CEILING       4096     /* the most --max-downloads may ask for                       */
 
 /* ── Download state ───────────────────────────────────────────────────────── */
 typedef enum {
@@ -166,12 +168,19 @@ typedef struct flux_download {
 typedef struct {
     flux_download_t *buckets[FLUX_REG_BUCKETS];
     int              count;
+    int              max_active;        /* downloads that may hold a worker at once */
     flux_bucket_t    global_bw;
     pthread_mutex_t  lock;
 } flux_registry_t;
 
 /* One-time init of the global registry (also initialises TLS). */
 int  flux_registry_init(flux_registry_t *reg);
+
+/* The most downloads that may be starting or running at once, 1 to FLUX_ACTIVE_CEILING (default
+ * FLUX_ACTIVE_DEFAULT). Each one holds a thread and up to FLUX_MAX_SEGMENTS sockets and buffers; a paused, finished
+ * or failed download holds none and does not count. A START or RESUME past the limit is refused with FLUX_ERR_LIMIT
+ * and changes nothing. Returns -1 (error set) for a value outside the range. */
+int  flux_registry_set_max_active(flux_registry_t *reg, int n);
 
 /* Stop every download (partial files and resume state are kept), join the
  * workers and free everything. */
@@ -193,10 +202,12 @@ void flux_registry_reap(flux_registry_t *reg, uint64_t now_ms);
 
 /* Validate the request and register a new download WITHOUT starting it.
  * Returns NULL (with the thread-local error set) on a bad URL/segment count,
- * out-of-memory, or an id that is still active. A finished download with the
- * same id is replaced. The caller replies to the client, then calls
- * flux_dl_launch() — so the client always sees the acknowledgement before any
- * event for this download. */
+ * out-of-memory, an id or a destination that is in use, or the limit of running
+ * downloads (flux_registry_set_max_active). A finished download with the same
+ * id is replaced, but only once every check has passed: a refusal changes
+ * nothing. The caller replies to the client, then calls flux_dl_launch() — so
+ * the client always sees the acknowledgement before any event for this
+ * download. */
 flux_download_t *flux_dl_start(flux_registry_t   *reg,
                                uint32_t           id,
                                const char        *url,
@@ -217,8 +228,9 @@ int  flux_dl_launch(flux_download_t *dl);
  * its resume state. Waits up to ~2 s for that to happen, then returns. */
 int  flux_dl_pause(flux_download_t *dl);
 
-/* Resume a paused download. */
-int  flux_dl_resume(flux_download_t *dl);
+/* Resume a paused or failed download. Refused with FLUX_ERR_LIMIT while the registry's limit of running downloads
+ * is reached. */
+int  flux_dl_resume(flux_registry_t *reg, flux_download_t *dl);
 
 /* Cancel: stop the worker, delete the partial file and resume state (a
  * finished download's output file is never touched), and release the download

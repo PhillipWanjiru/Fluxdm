@@ -106,6 +106,7 @@ static void test_errors(void) {
     EXPECT_STR(flux_strerror(FLUX_ERR_NOMEM),     "Out of memory");
     EXPECT_STR(flux_strerror(FLUX_ERR_DNS),       "DNS resolution failed");
     EXPECT_STR(flux_strerror(FLUX_ERR_DISK_WRITE),"Disk write failed");
+    EXPECT_STR(flux_strerror(FLUX_ERR_LIMIT),     "Too many downloads");
     EXPECT_STR(flux_strerror(FLUX_ERR_UNKNOWN),   "Unknown error");
 
     /* syserror */

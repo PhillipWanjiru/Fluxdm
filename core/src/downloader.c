@@ -243,12 +243,43 @@ static void dl_retire_locked(flux_registry_t *reg, flux_download_t *dl) {
     dl_free(dl);
 }
 
+/* How many downloads hold a worker: registered and about to be launched, probing, or running. A paused, finished or
+ * failed one holds none. `skip` is not counted: the entry that a new download is about to replace. Registry lock held. */
+static int workers_in_use_locked(const flux_registry_t *reg, const flux_download_t *skip) {
+    int n = 0;
+    for (unsigned b = 0; b < FLUX_REG_BUCKETS; b++) {
+        for (const flux_download_t *d = reg->buckets[b]; d; d = d->hash_next) {
+            dl_state_t s = get_state(d);
+            if (d != skip && (s == DL_IDLE || s == DL_PROBING || s == DL_RUNNING)) n++;
+        }
+    }
+    return n;
+}
+
+static int refuse_for_limit(int limit) {
+    flux_set_error(FLUX_ERR_LIMIT, "too many downloads are running (the limit is %d): wait for one to finish, "
+                   "or pause or cancel one", limit);
+    return -1;
+}
+
 int flux_registry_init(flux_registry_t *reg) {
     memset(reg, 0, sizeof(*reg));
+    reg->max_active = FLUX_ACTIVE_DEFAULT;
     pthread_mutex_init(&reg->lock, NULL);
     flux_bw_init(&reg->global_bw, 0);                 /* unlimited until told otherwise */
     flux_bw_set_burst_ms(&reg->global_bw, DL_BW_BURST_MS);
     return flux_tls_global_init();
+}
+
+int flux_registry_set_max_active(flux_registry_t *reg, int n) {
+    if (!reg || n < 1 || n > FLUX_ACTIVE_CEILING) {
+        flux_set_error(FLUX_ERR_BAD_STATE, "the limit on running downloads must be from 1 to %d", FLUX_ACTIVE_CEILING);
+        return -1;
+    }
+    pthread_mutex_lock(&reg->lock);
+    reg->max_active = n;
+    pthread_mutex_unlock(&reg->lock);
+    return 0;
 }
 
 flux_download_t *flux_registry_find(flux_registry_t *reg, uint32_t id) {
@@ -1576,22 +1607,21 @@ flux_download_t *flux_dl_start(flux_registry_t   *reg,
 
     /* The same id again: refuse while its worker is running, replace it
      * otherwise (a finished, failed or paused download being started afresh —
-     * its partial file is picked up through the resume state). */
+     * its partial file is picked up through the resume state). Nothing is
+     * replaced until every check below has passed, so a refused START leaves
+     * the registry as it was. */
     flux_download_t *old = reg_find_locked(reg, id);
-    if (old) {
-        if (dl_alive(old)) {
-            pthread_mutex_unlock(&reg->lock);
-            flux_set_error(FLUX_ERR_DUPLICATE, "download %u is already running", id);
-            dl_free(dl);
-            return NULL;
-        }
-        dl_retire_locked(reg, old);
+    if (old && dl_alive(old)) {
+        pthread_mutex_unlock(&reg->lock);
+        flux_set_error(FLUX_ERR_DUPLICATE, "download %u is already running", id);
+        dl_free(dl);
+        return NULL;
     }
 
     /* Two live downloads writing the same file would corrupt each other. */
     for (unsigned b = 0; b < FLUX_REG_BUCKETS; b++) {
         for (flux_download_t *d = reg->buckets[b]; d; d = d->hash_next) {
-            if (strcmp(d->file_path, dest_path) == 0 && (dl_alive(d) || get_state(d) == DL_PAUSED)) {
+            if (d != old && strcmp(d->file_path, dest_path) == 0 && (dl_alive(d) || get_state(d) == DL_PAUSED)) {
                 uint32_t other = d->id;
                 pthread_mutex_unlock(&reg->lock);
                 flux_set_error(FLUX_ERR_DUPLICATE, "the destination file is already used by download %u", other);
@@ -1601,6 +1631,15 @@ flux_download_t *flux_dl_start(flux_registry_t   *reg,
         }
     }
 
+    int limit = reg->max_active;
+    if (workers_in_use_locked(reg, old) >= limit) {
+        pthread_mutex_unlock(&reg->lock);
+        refuse_for_limit(limit);
+        dl_free(dl);
+        return NULL;
+    }
+
+    if (old) dl_retire_locked(reg, old);
     reg_insert_locked(reg, dl);
     pthread_mutex_unlock(&reg->lock);
     return dl;
@@ -1634,7 +1673,7 @@ int flux_dl_pause(flux_download_t *dl) {
     return 0;
 }
 
-int flux_dl_resume(flux_download_t *dl) {
+int flux_dl_resume(flux_registry_t *reg, flux_download_t *dl) {
     if (dl_alive(dl)) {
         int expected = 1;
         if (__atomic_compare_exchange_n(&dl->want_paused, &expected, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
@@ -1655,6 +1694,13 @@ int flux_dl_resume(flux_download_t *dl) {
         flux_set_error(FLUX_ERR_BAD_STATE, "download %u is %s and cannot be resumed", dl->id, state_name(s));
         return -1;
     }
+
+    pthread_mutex_lock(&reg->lock);
+    int limit = reg->max_active;
+    int busy  = workers_in_use_locked(reg, dl);
+    pthread_mutex_unlock(&reg->lock);
+    if (busy >= limit) return refuse_for_limit(limit);
+
     if (dl->thread_started && !dl->joined) { pthread_join(dl->thread, NULL); dl->joined = 1; }
     return launch_worker(dl);
 }

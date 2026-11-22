@@ -281,7 +281,7 @@ static void dispatch(flux_ipc_server_t *srv, flux_ipc_client_t *c,
 
     case FLUX_CMD_RESUME:
         if (!(dl = flux_registry_find(reg, id))) { reply_error(c, id, FLUX_WIRE_ERR_NOT_FOUND, "no such download"); break; }
-        if (flux_dl_resume(dl) < 0) reply_last_error(c, id); else reply_ok(c, id);
+        if (flux_dl_resume(reg, dl) < 0) reply_last_error(c, id); else reply_ok(c, id);
         break;
 
     case FLUX_CMD_CANCEL:

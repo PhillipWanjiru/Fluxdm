@@ -76,7 +76,7 @@ tested seam.
 | Thread | Count | Responsibility |
 |---|---|---|
 | **IPC thread** | 1 | Runs the `epoll` loop over the listening socket, up to 16 client connections (`FLUX_IPC_MAX_CLIENTS`) and a wake-up `eventfd`. Reads commands, owns the download registry, replies to commands. |
-| **Worker** | 1 per download | Probes, prepares, then drives all segments of its download from one `epoll` loop. Pushes events (progress, completion, asynchronous errors) into the client output queues. |
+| **Worker** | 1 per running download (at most 256; `--max-downloads`) | Probes, prepares, then drives all segments of its download from one `epoll` loop. Pushes events (progress, completion, asynchronous errors) into the client output queues. |
 
 The rules that follow from this:
 
@@ -457,6 +457,7 @@ it is tested against a stand-in (`npm run test:electron`). The page is treated a
 | Power loss mid-download | Up to 3 s of per-segment progress is repeated on the next run; the file is not corrupted, because all writes are positional into a pre-allocated file. |
 | Remote file changes while paused | The validator no longer matches: the download starts over and the log says why. |
 | Disk too small | The download is refused at the start with a disk-space error, before any bytes are fetched, saying how big the file is and how much is free. The free space is compared first and `fallocate` is the second check (a quota, another writer); either way the file and whatever `fallocate` took are removed. A file system without `fallocate` has only the first check, so several large downloads at once can still fill it; the writes then fail with a disk-space error and each download keeps what it has written. |
+| More downloads than the limit | A `START` or `RESUME` past the limit (256 running at once by default, `--max-downloads`) is refused with a message that names it, and nothing else changes: the registry, the paused download whose id was named, the files. A paused, finished or failed download holds no worker and does not count. The daemon's own queue (`fluxdm.max-concurrent-downloads`, 4 by default) keeps well inside the limit, which is there for a client that does not. |
 | Server answers `429` / `503` | Handled by the host gate: connections are cut to what the server tolerates, `Retry-After` is honoured, and the download waits within its patience ([RATE_LIMITING.md](RATE_LIMITING.md)). |
 | Server ignores `Range` | One segment adopts the probe's connection and streams the whole body. |
 | A client stops reading events | Progress frames are dropped above 256 KiB queued; the client is disconnected above 8 MiB. Other clients and all downloads are unaffected. |
