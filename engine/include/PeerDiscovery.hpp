@@ -146,6 +146,11 @@ public:
     size_t tracker_count()const;
     size_t dht_node_count()const;
 
+    /* Our identity, made from the kernel's random bytes when this object was made and kept for as long as it lives:
+     * a 20-byte DHT node ID, and a 20-byte peer ID, "-FD0100-" and twelve digits. */
+    const NodeID&      node_id() const { return my_node_id_; }
+    const std::string& peer_id() const { return my_peer_id_; }
+
     /* Callbacks */
     using OnPeers   = std::function<void(const std::vector<Peer>&, const std::string& source)>;
     using OnTracker = std::function<void(const Tracker&, bool success)>;
@@ -156,6 +161,7 @@ public:
 private:
     uint16_t       listen_port_;
     NodeID         my_node_id_;
+    std::string    my_peer_id_;
     std::atomic<bool> running_ { false };
 
     mutable std::mutex               peers_mu_;

@@ -119,6 +119,14 @@ contain incompatible changes; they are listed under **Changed** or **Removed** a
   short, or an empty one, was read as "has the rest": an empty bitfield answered piece 0, and one with three
   entries answered piece 3 once pieces 0 to 2 were done. It now offers nothing past the bitfield's end. 21 new
   checks (149 to 170); 4 of them fail on the old code. (The engine is not linked into the product yet.)
+- **The engine's identity comes from the kernel's random bytes.** The peer ID came from a Mersenne Twister seeded
+  with the clock, so two engines started in the same second had the same peer ID, and the periodic announce made a
+  new one every 30 seconds, which a tracker sees as a new peer each time. The DHT node ID and the UDP tracker's
+  transaction IDs came from a generator seeded with 32 bits. All three now come from `getrandom`, the digits of the
+  peer ID are drawn without bias, the peer ID is made once, when the `PeerDiscovery` is, and kept (`peer_id()` and
+  `node_id()` read them), and when the kernel has no bytes to give the announce fails with a message and no ID is
+  made from anything guessable. `tests/test_engine.cpp` gained 10 checks (170 to 180); nine of ten deliberate
+  breakages are caught. (The engine is not linked into the product yet.)
 - **The browser extension no longer loses downloads.** It cancelled every download the browser started and handed it
   to nothing: its native-messaging host answered `ok` to every message, and nobody was listening to the extension's
   own announcement. It now offers each download to the host and cancels the browser's copy only when the host
