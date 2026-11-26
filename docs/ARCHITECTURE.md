@@ -123,7 +123,10 @@ or cancel interrupts it immediately; DNS resolution is the one blocking call. Tr
 `PROBE_ATTEMPTS` = 4 tries. A server that answers `429` / `503` is waited for as long as the patience
 allows rather than failed (see [RATE_LIMITING.md](RATE_LIMITING.md)). When the server ignores `Range`
 and answers `200`, the probe's connection is adopted by a single segment, so the body that was
-already in flight is not thrown away.
+already in flight is not thrown away. Otherwise the probe's connection is not wasted either: the one byte it
+asked for, a redirect's empty body or a short error page is read to its end and the connection is given to the
+pool (2.4), where the first segment finds it; a redirect to the same server is then followed over the same
+connection.
 
 **Prepare.** Decide whether the partial file on disk can be resumed (2.5), open the output, compare
 its size with the free space, reserve the whole size with `fallocate(2)` (so a file that cannot fit is
@@ -172,6 +175,7 @@ bytes twice and count them twice.
 stateDiagram-v2
     [*] --> Pending
     Pending --> Connecting: gate grants a slot
+    Pending --> Requesting: gate grants a slot, a kept connection is waiting (2.4)
     Pending --> Retrying: gate says wait
     Connecting --> TLS: TCP up (https)
     Connecting --> Requesting: TCP up (http)
@@ -182,7 +186,7 @@ stateDiagram-v2
     Headers --> Retrying: redirect (immediately, to the new target)
     Body --> Throttled: bandwidth limiter
     Throttled --> Body
-    Body --> Complete: range fully written
+    Body --> Complete: range fully written (the connection goes back to the pool, 2.4)
     Body --> Retrying: reset, timeout, short body
     Connecting --> Retrying: connect failed
     Retrying --> Pending: back-off elapsed
@@ -229,6 +233,45 @@ kept and can be resumed.
 - Log lines never contain URL credentials or query strings: signed URLs carry their secrets there. Error
   messages about a URL (which the daemon logs and the UI shows) name it without its `user:password@`
   part (`http_url_redact`).
+
+**Connection reuse.** Requests do not say `Connection: close`. A connection whose response has been read to its
+very end goes into a process-wide pool (`flux_pool_*` in `connection.c`, one mutex) and the next request to the
+same server takes it, which saves the TCP connect, the TLS handshake and the slow start of a new connection. That
+serves the probe's connection to the first segment (8 segments take 8 connections, not 9), a redirect to the same
+server, a retry, and the second download from the same site.
+
+- *What is kept.* Only a connection the server means to keep (HTTP/1.1 without `Connection: close`, or HTTP/1.0
+  with `keep-alive`) whose body ended exactly where its framing said: the `Content-Length` reached, or the last
+  chunk read (never waited for: a ranged chunked body whose last chunk has not come by the time the range is
+  complete is not kept), with nothing left in the buffer. A body that ends when the peer closes, a `206` whose `Content-Length` contradicts its
+  `Content-Range`, and a server that says it is closing (`Keep-Alive: max=0`, or a `timeout` of a second or less,
+  too short to be worth it) keep the connection out of the pool.
+- *The key.* Host name (not case-sensitive), port and scheme; and the peer address too when the download has
+  pinned one, so a download's segments stay on the address that worked for its probe. A connection made for
+  `localhost` is not used for `127.0.0.1`, and a TLS connection, verified against its host name when it was made,
+  is not used for another.
+- *How long and how many.* `--idle-timeout` seconds (default 10, at most 120, `0` = off), cut to the server's own
+  `Keep-Alive: timeout` less a fifth of it (at least a second). At most 8 idle connections per server and 64 in
+  all; when one is over, the one that has been idle longest is closed. The IPC loop closes the expired ones every
+  second. An idle connection holds no slot of the host gate ([RATE_LIMITING.md](RATE_LIMITING.md)): the slot is taken before a
+  connection is, and given back when it goes idle.
+- *Looked at before it is trusted.* A server closes an idle connection whenever it likes, so a connection is looked
+  at when it is taken: a peer that has hung up, or has sent anything at all (nobody asked), is closed and the next
+  one is tried. For a plain connection the look is `recv(MSG_PEEK)`; over TLS the TLS layer is asked instead,
+  because the socket also carries records that are not data (TLS 1.3 session tickets) and a raw peek would see them.
+- *When the look is not enough.* A server may close the connection in the moment between the look and the
+  request, which no look can rule out. It shows as a request that cannot be sent, or as a connection that closes
+  before the first byte of the answer. That is repeated at once on a new connection, without spending a retry or
+  waiting, and the segment's next attempt skips the pool (the rest of what it holds was idle as long). One rule
+  decides it for the probe and the segments alike (`flux_conn_went_stale`): a kept connection, no byte of the
+  answer, and not a timeout. A timeout is not this: a server that was reached and said nothing has closed nothing,
+  and that is an ordinary retry. Nor is the same failure on a connection that was just made, or on a kept one once
+  the answer has begun: those are the server's, and each spends a retry.
+- *Not for a server that is rationing.* A `429` or `503` closes the connections kept for that server, and while its
+  allowance is below the open one or a `Retry-After` pause runs, finished connections are closed rather than kept.
+- *What cannot be caught.* A server that sends more than it said, after the connection has been checked and
+  before it is used, is answered by its own stray bytes; the response is checked like any other (status, byte
+  range, size), so the download fails with a clear message and nothing wrong is written.
 
 ### 2.5 Resume
 
@@ -460,6 +503,7 @@ it is tested against a stand-in (`npm run test:electron`). The page is treated a
 | More downloads than the limit | A `START` or `RESUME` past the limit (256 running at once by default, `--max-downloads`) is refused with a message that names it, and nothing else changes: the registry, the paused download whose id was named, the files. A paused, finished or failed download holds no worker and does not count. The daemon's own queue (`fluxdm.max-concurrent-downloads`, 4 by default) keeps well inside the limit, which is there for a client that does not. |
 | Server answers `429` / `503` | Handled by the host gate: connections are cut to what the server tolerates, `Retry-After` is honoured, and the download waits within its patience ([RATE_LIMITING.md](RATE_LIMITING.md)). |
 | Server ignores `Range` | One segment adopts the probe's connection and streams the whole body. |
+| A kept connection the server had closed | Found out when it is taken (the peer's hang-up is visible) or, when the server was a moment faster, when the request cannot be sent or the connection closes before the first byte of the answer. The request is made again at once on a new connection; no retry is spent, and the log says so at debug level. |
 | A client stops reading events | Progress frames are dropped above 256 KiB queued; the client is disconnected above 8 MiB. Other clients and all downloads are unaffected. |
 | Malformed IPC frame (bad magic, bad version, oversized payload) | The client is disconnected; the stream cannot be resynchronised. The core keeps running. |
 | 17th client connects | Refused (`FLUX_IPC_MAX_CLIENTS` = 16). |

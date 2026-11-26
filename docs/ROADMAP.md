@@ -102,8 +102,10 @@ In rough order. Each item says what it depends on, so the order is not arbitrary
   instead of leaving a connection idle. The engine layer's `SegmentManager` and `AdaptiveTuner` were written for
   this; they are integrated only if the benchmark shows a gap that they close, and otherwise the core gets the
   rule itself.
-- **Connection reuse and TLS session resumption.** Requests currently use `Connection: close`, so every
-  retry pays a new TCP and TLS handshake. The connection pool code exists; it is not used.
+- **TLS session resumption.** Idle connections are kept for the next request (`--idle-timeout`), but a new
+  connection to a server that was talked to a minute ago still pays a full handshake, and a download with 8 or 64
+  segments pays it once per segment. Caching the session per server (`SSL_get1_session`, `SSL_set_session`)
+  shortens those; it is worth doing only if the benchmark shows the handshakes in the total.
 - **Proxy support.** `http_proxy` / `https_proxy` environment variables and `CONNECT`.
 - **Packaging.** A `systemd --user` unit, a `.deb`, and release artifacts built by CI.
 - **Persistent host knowledge.** Remember what each host tolerates across restarts, so the first
@@ -198,7 +200,7 @@ Stated plainly, so nobody has to find them the hard way.
 |---|---|
 | Platform | Linux only. The core uses `epoll`, `eventfd` and `fallocate`. |
 | Protocols | HTTP/1.1 and HTTPS only: no FTP, SFTP, HTTP/2 or HTTP/3. |
-| Network | No proxy support; the core connects directly. Requests use `Connection: close` (connection reuse is the next change). |
+| Network | No proxy support; the core connects directly. Idle connections are kept for the next request (10 s by default, `--idle-timeout`); a new TLS connection still pays a full handshake (no session resumption). |
 | Requests | No cookies, custom headers or `Referer`; Basic authentication from URL userinfo only. |
 | Integrity | A file that changes in place without changing size during a single uninterrupted run is not detected (see "Validate on every segment"). A resume does validate. |
 | `Retry-After` | Only the delta-seconds form is understood (the HTTP-date form is ignored), capped at one hour. |

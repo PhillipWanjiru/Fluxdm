@@ -19,6 +19,11 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sched.h>
 
 /* Pull in the modules under test directly via source inclusion.
  * This avoids needing a shared library and keeps the test self-contained. */
@@ -27,6 +32,7 @@
 #include "../core/include/checksum.h"
 #include "../core/include/resume.h"
 #include "../core/include/hostgate.h"
+#include "../core/include/connection.h"
 #include "../core/include/protocol/http.h"
 
 /* ── Tiny test framework ──────────────────────────────────────────────────── */
@@ -1173,6 +1179,471 @@ static void print_summary(void) {
     }
 }
 
+
+/* ── Suite 9: connection pool ─────────────────────────────────────────────── */
+/* Real sockets on the loopback: what the pool decides about a connection (is the peer still there?) is a fact about
+ * a socket, and a mock would only test the mock. The pool is keyed by the connection's host *name*, so one listener
+ * serves any number of "servers": each connection is given the name it is to be known by. */
+#define PT0 5000000ull                       /* an arbitrary "now" (ms) */
+
+static int      pool_lfd = -1;
+static uint16_t pool_port;
+
+static void pool_listen(void) {
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family      = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    pool_lfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (bind(pool_lfd, (struct sockaddr *)&a, sizeof a) != 0 || listen(pool_lfd, 512) != 0) {
+        perror("pool test listener");
+        exit(2);
+    }
+    socklen_t l = sizeof a;
+    getsockname(pool_lfd, (struct sockaddr *)&a, &l);
+    pool_port = ntohs(a.sin_port);
+}
+
+static struct sockaddr_in pool_peer_addr(uint16_t port) {
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family      = AF_INET;
+    a.sin_port        = htons(port);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    return a;
+}
+
+/* A connection to the listener, known as `host`, in the state a segment leaves it in when it has read a response to
+ * the end. *peer (if not NULL) receives the server's end of it. */
+static flux_conn_t *pool_conn(const char *host, int *peer) {
+    flux_conn_t *c = flux_conn_new(host, pool_port, 0);
+    if (!c) return NULL;
+    struct sockaddr_in a = pool_peer_addr(pool_port);
+    flux_conn_set_addr(c, (const struct sockaddr *)&a, sizeof a);
+    if (flux_conn_start_connect(c) < 0) { flux_conn_close(c); return NULL; }
+    struct pollfd p = { .fd = c->fd, .events = POLLOUT };
+    poll(&p, 1, 2000);
+    if (flux_conn_finish_connect(c) != 1) { flux_conn_close(c); return NULL; }
+    if (peer) *peer = accept(pool_lfd, NULL, NULL);
+    c->keepalive      = 1;
+    c->requests_left  = UINT32_MAX;
+    return c;
+}
+
+static int peer_closed(int fd) {             /* did the other end close the connection? */
+    struct pollfd p = { .fd = fd, .events = POLLIN };
+    if (poll(&p, 1, 1000) != 1) return 0;
+    char b;
+    return recv(fd, &b, 1, MSG_DONTWAIT) == 0;
+}
+
+static int peer_quiet(int fd) {              /* has nothing at all happened on the other end? */
+    struct pollfd p = { .fd = fd, .events = POLLIN };
+    return poll(&p, 1, 30) == 0;
+}
+
+static void pool_reset(void) {
+    flux_pool_set_idle_ms(FLUX_CONN_IDLE_DEFAULT_S * 1000u);
+    flux_pool_close_all();
+}
+
+static void close_all_fds(int *fds, int n) {
+    for (int i = 0; i < n; i++) if (fds[i] >= 0) close(fds[i]);
+}
+
+static void test_pool_policy(void) {
+    SUITE("connection.c — how long a connection is kept");
+    pool_reset();
+    flux_conn_t k;
+    memset(&k, 0, sizeof k);
+    k.requests_left = UINT32_MAX;
+
+    EXPECT_EQ(flux_pool_idle_ms(), 10000);
+    EXPECT_EQ(flux_pool_enabled(), 1);
+    EXPECT_EQ(flux_pool_keep_ms(&k), 10000);                    /* the server said nothing: our time */
+
+    k.idle_hint_ms = 30000;  EXPECT_EQ(flux_pool_keep_ms(&k), 10000);    /* it is patient: our time still */
+    k.idle_hint_ms = 12000;  EXPECT_EQ(flux_pool_keep_ms(&k), 9600);     /* 12 s less a fifth */
+    k.idle_hint_ms = 5000;   EXPECT_EQ(flux_pool_keep_ms(&k), 4000);     /* ...less one second, where a fifth is less */
+    k.idle_hint_ms = 1200;   EXPECT_EQ(flux_pool_keep_ms(&k), 200);
+    k.idle_hint_ms = 1000;   EXPECT_EQ(flux_pool_keep_ms(&k), 0);        /* about to be closed: not worth it */
+    k.idle_hint_ms = 1;      EXPECT_EQ(flux_pool_keep_ms(&k), 0);        /* "timeout=0" */
+    k.idle_hint_ms = 0;
+    k.requests_left = 1;     EXPECT_EQ(flux_pool_keep_ms(&k), 10000);
+    k.requests_left = 0;     EXPECT_EQ(flux_pool_keep_ms(&k), 0);        /* "max=0": the server takes no more */
+    k.requests_left = UINT32_MAX;
+
+    EXPECT_EQ(flux_pool_set_idle_ms(2000), 0);
+    EXPECT_EQ(flux_pool_keep_ms(&k), 2000);
+    k.idle_hint_ms = 30000;  EXPECT_EQ(flux_pool_keep_ms(&k), 2000);     /* never longer than ours */
+    k.idle_hint_ms = 0;
+    EXPECT_EQ(flux_pool_set_idle_ms(120000), 0);                /* the ceiling is allowed... */
+    EXPECT_EQ(flux_pool_set_idle_ms(120001), -1);               /* ...and nothing above it */
+    EXPECT_EQ(flux_last_error(), FLUX_ERR_BAD_STATE);
+    EXPECT_EQ(flux_pool_idle_ms(), 120000);                     /* a refused value changes nothing */
+    EXPECT_EQ(flux_pool_set_idle_ms(0), 0);
+    EXPECT_EQ(flux_pool_enabled(), 0);
+    EXPECT_EQ(flux_pool_keep_ms(&k), 0);
+    pool_reset();
+}
+
+static void test_pool_take_give(void) {
+    SUITE("connection.c — pool: give, take, and what makes a connection the right one");
+    pool_reset();
+    int peer[4] = { -1, -1, -1, -1 };
+
+    EXPECT(flux_pool_take("a.test", pool_port, 0, NULL, 0, PT0) == NULL);        /* an empty pool has nothing */
+
+    flux_conn_t *c = pool_conn("a.test", &peer[0]);
+    EXPECT(c != NULL);
+    c->bytes_recv = 99; c->bytes_sent = 42; c->reused = 1;
+    flux_pool_give(c, PT0);
+    EXPECT_EQ(flux_pool_idle_count(), 1);
+    EXPECT(peer_quiet(peer[0]));                                 /* kept: not closed */
+
+    /* the key: name, port, TLS — and the peer address, when one is asked for */
+    EXPECT(flux_pool_take("b.test", pool_port, 0, NULL, 0, PT0 + 1) == NULL);
+    EXPECT(flux_pool_take("a.test", (uint16_t)(pool_port + 1), 0, NULL, 0, PT0 + 1) == NULL);
+    EXPECT(flux_pool_take("a.test", pool_port, 1, NULL, 0, PT0 + 1) == NULL);
+    struct sockaddr_in other = pool_peer_addr((uint16_t)(pool_port + 1));
+    EXPECT(flux_pool_take("a.test", pool_port, 0, (const struct sockaddr *)&other, sizeof other, PT0 + 1) == NULL);
+    EXPECT_EQ(flux_pool_idle_count(), 1);                        /* a miss takes nothing */
+
+    struct sockaddr_in same = pool_peer_addr(pool_port);
+    flux_conn_t *t = flux_pool_take("A.TEST", pool_port, 0, (const struct sockaddr *)&same, sizeof same, PT0 + 1);
+    EXPECT(t == c);                                              /* names are not case-sensitive */
+    EXPECT_EQ(flux_pool_idle_count(), 0);
+    EXPECT_EQ(t->reused, 1);
+    EXPECT(t->bytes_recv == 0 && t->bytes_sent == 0);            /* a fresh count: it is told apart by what it hears next */
+    EXPECT(flux_pool_take("a.test", pool_port, 0, NULL, 0, PT0 + 1) == NULL);    /* and it is gone from the pool */
+
+    /* given back and taken again, with no address asked for */
+    t->reused = 0;
+    flux_pool_give(t, PT0 + 2);
+    t = flux_pool_take("a.test", pool_port, 0, NULL, 0, PT0 + 3);
+    EXPECT(t == c);
+    EXPECT(peer_quiet(peer[0]));
+
+    /* most recently idle first */
+    flux_conn_t *c2 = pool_conn("a.test", &peer[1]);
+    flux_conn_t *c3 = pool_conn("a.test", &peer[2]);
+    flux_pool_give(c2, PT0 + 4);
+    flux_pool_give(c3, PT0 + 5);
+    flux_pool_give(t,  PT0 + 6);
+    EXPECT_EQ(flux_pool_idle_count(), 3);
+    EXPECT(flux_pool_take("a.test", pool_port, 0, NULL, 0, PT0 + 7) == t);
+    EXPECT(flux_pool_take("a.test", pool_port, 0, NULL, 0, PT0 + 7) == c3);
+    EXPECT(flux_pool_take("a.test", pool_port, 0, NULL, 0, PT0 + 7) == c2);
+    EXPECT(flux_pool_take("a.test", pool_port, 0, NULL, 0, PT0 + 7) == NULL);
+    flux_conn_close(t); flux_conn_close(c2); flux_conn_close(c3);
+    close_all_fds(peer, 4);
+    pool_reset();
+}
+
+static void test_pool_went_stale(void) {
+    SUITE("connection.c — a kept connection that breaks before the server has said a word is not the server's fault");
+    pool_reset();
+    flux_conn_t k;
+    memset(&k, 0, sizeof k);
+
+    EXPECT(!flux_conn_went_stale(NULL, FLUX_ERR_NETWORK));                  /* nothing to blame it on */
+    EXPECT(!flux_conn_went_stale(&k, FLUX_ERR_NETWORK));                    /* made for this request: not a kept one */
+    k.reused = 1;
+    const flux_error_t because[] = { FLUX_ERR_NETWORK, FLUX_ERR_RESET, FLUX_ERR_PIPE, FLUX_ERR_TLS_IO, FLUX_ERR_SYS };
+    for (size_t i = 0; i < sizeof because / sizeof because[0]; i++)
+        EXPECT(flux_conn_went_stale(&k, because[i]));                       /* closed, reset, or written to in vain */
+    EXPECT(!flux_conn_went_stale(&k, FLUX_ERR_TIMEOUT_));                   /* reached, and silent: nothing was closed */
+    k.bytes_recv = 1;
+    for (size_t i = 0; i < sizeof because / sizeof because[0]; i++)
+        EXPECT(!flux_conn_went_stale(&k, because[i]));                      /* it had begun to answer: the server's own */
+
+    /* what the pool hands over is exactly such a connection, until it hears something */
+    int peer = -1;
+    flux_conn_t *c = pool_conn("s.test", &peer);
+    EXPECT(c != NULL);
+    c->bytes_recv = 700;                                                    /* the response it carried before */
+    EXPECT(!flux_conn_went_stale(c, FLUX_ERR_NETWORK));                     /* not taken yet */
+    flux_pool_give(c, PT0);
+    flux_conn_t *t = flux_pool_take("s.test", pool_port, 0, NULL, 0, PT0 + 1);
+    EXPECT(t == c);
+    EXPECT(flux_conn_went_stale(t, FLUX_ERR_NETWORK));
+    EXPECT(!flux_conn_went_stale(t, FLUX_ERR_TIMEOUT_));
+    t->bytes_recv = 1;                                                      /* a byte of the answer */
+    EXPECT(!flux_conn_went_stale(t, FLUX_ERR_NETWORK));
+    flux_pool_give(t, PT0 + 2);                                             /* and once given back it is not "taken" any more */
+    EXPECT(!flux_conn_went_stale(t, FLUX_ERR_NETWORK));
+    flux_conn_close(flux_pool_take("s.test", pool_port, 0, NULL, 0, PT0 + 3));
+    close_all_fds(&peer, 1);
+    pool_reset();
+}
+
+static void test_pool_refusals(void) {
+    SUITE("connection.c — pool: what is not kept");
+    pool_reset();
+    int peer[8];
+    for (int i = 0; i < 8; i++) peer[i] = -1;
+    flux_conn_t *c;
+
+    c = pool_conn("r.test", &peer[0]);  c->keepalive = 0;                       /* the server said it will close it */
+    flux_pool_give(c, PT0);
+    EXPECT(peer_closed(peer[0]));
+
+    c = pool_conn("r.test", &peer[1]);  c->requests_left = 0;                   /* ...or that it takes no more */
+    flux_pool_give(c, PT0);
+    EXPECT(peer_closed(peer[1]));
+
+    c = pool_conn("r.test", &peer[2]);  c->idle_hint_ms = 1000;                 /* ...or will not keep it long */
+    flux_pool_give(c, PT0);
+    EXPECT(peer_closed(peer[2]));
+
+    c = pool_conn("r.test", &peer[3]);  c->state = CONN_STATE_ERROR;            /* broken */
+    flux_pool_give(c, PT0);
+    EXPECT(peer_closed(peer[3]));
+
+    c = pool_conn("r.test", &peer[4]);  c->rbuf[0] = 'x'; c->rbuf_end = 1;      /* bytes of the response left unread */
+    flux_pool_give(c, PT0);
+    EXPECT(peer_closed(peer[4]));
+
+    c = pool_conn("r.test", &peer[5]);  c->addr_len = 0;                        /* nobody can say which peer it is */
+    flux_pool_give(c, PT0);
+    EXPECT(peer_closed(peer[5]));
+
+    flux_pool_set_idle_ms(0);                                                   /* reuse switched off */
+    c = pool_conn("r.test", &peer[6]);
+    flux_pool_give(c, PT0);
+    EXPECT(peer_closed(peer[6]));
+    pool_reset();
+
+    flux_pool_give(NULL, PT0);                                                  /* nothing is nothing */
+    EXPECT_EQ(flux_pool_idle_count(), 0);                                       /* none of them was ever kept */
+    c = pool_conn("r.test", &peer[7]);                                          /* and the good one is */
+    flux_pool_give(c, PT0);
+    EXPECT_EQ(flux_pool_idle_count(), 1);
+    EXPECT(peer_quiet(peer[7]));
+    close_all_fds(peer, 8);
+    pool_reset();
+}
+
+static void test_pool_liveness(void) {
+    SUITE("connection.c — pool: a connection is looked at before it is trusted");
+    pool_reset();
+    int peer[4] = { -1, -1, -1, -1 };
+
+    flux_conn_t *c = pool_conn("l.test", &peer[0]);
+    flux_pool_give(c, PT0);
+    close(peer[0]); peer[0] = -1;                                  /* the server hangs up on the idle connection */
+    struct pollfd p = { .fd = -1 };  (void)p;
+    usleep(20000);
+    EXPECT(flux_pool_take("l.test", pool_port, 0, NULL, 0, PT0 + 1) == NULL);
+    EXPECT_EQ(flux_pool_idle_count(), 0);                          /* ...and it is not handed out, nor kept */
+
+    c = pool_conn("l.test", &peer[1]);
+    flux_pool_give(c, PT0);
+    EXPECT_EQ((int)send(peer[1], "HTTP/1.1 200 OK\r\n", 17, 0), 17);   /* the server says something nobody asked for */
+    usleep(20000);
+    EXPECT(flux_pool_take("l.test", pool_port, 0, NULL, 0, PT0 + 1) == NULL);
+    EXPECT_EQ(flux_pool_idle_count(), 0);
+
+    /* a dead one in front of a good one: the good one is found */
+    flux_conn_t *good = pool_conn("l.test", &peer[2]);
+    flux_conn_t *dead = pool_conn("l.test", &peer[3]);
+    flux_pool_give(good, PT0);
+    flux_pool_give(dead, PT0 + 1);                                 /* the one taken first */
+    close(peer[3]); peer[3] = -1;
+    usleep(20000);
+    flux_conn_t *t = flux_pool_take("l.test", pool_port, 0, NULL, 0, PT0 + 2);
+    EXPECT(t == good);
+    EXPECT_EQ(flux_pool_idle_count(), 0);
+    flux_conn_close(t);
+    close_all_fds(peer, 4);
+    pool_reset();
+}
+
+static void test_pool_expiry(void) {
+    SUITE("connection.c — pool: connections that have waited too long");
+    pool_reset();
+    int peer[7];
+    for (int i = 0; i < 7; i++) peer[i] = -1;
+
+    flux_conn_t *c = pool_conn("e.test", &peer[0]);
+    flux_pool_give(c, PT0);                                        /* good until PT0 + 10000 */
+    flux_conn_t *t = flux_pool_take("e.test", pool_port, 0, NULL, 0, PT0 + 9999);
+    EXPECT(t == c);                                                /* the last moment it is good */
+    flux_pool_give(t, PT0);
+    EXPECT(flux_pool_take("e.test", pool_port, 0, NULL, 0, PT0 + 10000) == NULL);
+    EXPECT(peer_closed(peer[0]));                                  /* an expired connection is closed, not just skipped */
+    EXPECT_EQ(flux_pool_idle_count(), 0);
+
+    /* the server's own idea of how long it will wait cuts it short */
+    c = pool_conn("e.test", &peer[1]);  c->idle_hint_ms = 5000;
+    flux_pool_give(c, PT0);                                        /* good until PT0 + 4000 */
+    EXPECT(flux_pool_take("e.test", pool_port, 0, NULL, 0, PT0 + 4000) == NULL);
+    EXPECT(peer_closed(peer[1]));
+
+    /* the reaper closes them without anyone asking for one */
+    flux_conn_t *a = pool_conn("e.test", &peer[2]);
+    flux_conn_t *b = pool_conn("e.test", &peer[3]);
+    flux_conn_t *d = pool_conn("f.test", &peer[4]);
+    flux_pool_give(a, PT0);                                        /* until PT0 + 10000 */
+    flux_pool_give(b, PT0 + 6000);                                 /* until PT0 + 16000 */
+    flux_pool_give(d, PT0 + 3000);                                 /* until PT0 + 13000 */
+    flux_pool_reap(PT0 + 9999);
+    EXPECT_EQ(flux_pool_idle_count(), 3);
+    flux_pool_reap(PT0 + 10000);
+    EXPECT_EQ(flux_pool_idle_count(), 2);
+    EXPECT(peer_closed(peer[2]) && peer_quiet(peer[3]) && peer_quiet(peer[4]));
+    flux_pool_reap(PT0 + 13000);
+    EXPECT_EQ(flux_pool_idle_count(), 1);
+    EXPECT(peer_closed(peer[4]) && peer_quiet(peer[3]));
+    flux_pool_reap(PT0 + 16000);
+    EXPECT_EQ(flux_pool_idle_count(), 0);
+    EXPECT(peer_closed(peer[3]));
+
+    /* expired ones are cleared out when something else is given, so a server that is never asked again leaves nothing behind */
+    a = pool_conn("g.test", &peer[5]);
+    flux_pool_give(a, PT0);
+    flux_conn_t *z = pool_conn("h.test", &peer[6]);
+    flux_pool_give(z, PT0 + 20000);
+    EXPECT_EQ(flux_pool_idle_count(), 1);
+    EXPECT(peer_closed(peer[5]));
+    close_all_fds(peer, 7);
+    pool_reset();
+}
+
+static void test_pool_caps(void) {
+    SUITE("connection.c — pool: at most so many, the stalest give way");
+    pool_reset();
+    EXPECT_EQ(FLUX_CONN_POOL_PER_HOST, 8);
+    EXPECT_EQ(FLUX_CONN_POOL_MAX, 64);
+
+    /* one server: the ninth connection makes the one that has waited longest give way */
+    int peer[9];
+    flux_conn_t *c[9];
+    for (int i = 0; i < 9; i++) { peer[i] = -1; c[i] = pool_conn("p.test", &peer[i]); }
+    for (int i = 0; i < 9; i++) flux_pool_give(c[i], PT0 + (uint64_t)i);
+    EXPECT_EQ(flux_pool_idle_count(), 8);
+    EXPECT(peer_closed(peer[0]));                                  /* the first given is the stalest */
+    int quiet = 1;
+    for (int i = 1; i < 9; i++) quiet &= peer_quiet(peer[i]);
+    EXPECT(quiet);
+    EXPECT(flux_pool_take("p.test", pool_port, 0, NULL, 0, PT0 + 20) == c[8]);   /* newest first, as ever */
+    flux_conn_close(c[8]);
+    close_all_fds(peer, 9);
+    pool_reset();
+
+    /* many servers: 9 servers keeping 7 each is 63; a tenth and an eleventh with one each make 65 (no server is over its
+     * own limit, so it is the total that is), and the connection that has waited longest of all goes */
+    enum { HOSTS = 9, EACH = 7, TOTAL = HOSTS * EACH + 2 };
+    static int      fds[TOTAL];
+    flux_conn_t    *conns[TOTAL];
+    int n = 0;
+    for (int h = 0; h < HOSTS + 2; h++) {
+        char name[16];
+        snprintf(name, sizeof name, "q%d.test", h);
+        for (int i = 0; i < (h < HOSTS ? EACH : 1); i++, n++) { fds[n] = -1; conns[n] = pool_conn(name, &fds[n]); }
+    }
+    EXPECT_EQ(n, TOTAL);
+    for (int i = 0; i < n; i++) flux_pool_give(conns[i], PT0 + (uint64_t)i);
+    EXPECT_EQ(flux_pool_idle_count(), 64);
+    EXPECT(peer_closed(fds[0]));                                   /* the one that had waited longest of all */
+    EXPECT(peer_quiet(fds[1]) && peer_quiet(fds[n - 1]));
+    flux_pool_close_all();
+    EXPECT_EQ(flux_pool_idle_count(), 0);
+    int all_closed = 1;
+    for (int i = 1; i < n; i++) all_closed &= peer_closed(fds[i]);
+    EXPECT(all_closed);                                            /* close_all says goodbye to every one of them */
+    close_all_fds(fds, n);
+    pool_reset();
+}
+
+static void test_pool_drop_host(void) {
+    SUITE("connection.c — pool: a server that says no loses the connections kept for it");
+    pool_reset();
+    int peer[7];
+    for (int i = 0; i < 7; i++) peer[i] = -1;
+
+    for (int i = 0; i < 3; i++) flux_pool_give(pool_conn("x.test", &peer[i]), PT0);
+    for (int i = 3; i < 6; i++) flux_pool_give(pool_conn("y.test", &peer[i]), PT0);
+    EXPECT_EQ(flux_pool_idle_count(), 6);
+
+    flux_pool_drop_host("X.test", (uint16_t)(pool_port + 1));      /* another port: not this server */
+    EXPECT_EQ(flux_pool_idle_count(), 6);
+    flux_pool_drop_host("x.test", pool_port);
+    EXPECT_EQ(flux_pool_idle_count(), 3);
+    EXPECT(peer_closed(peer[0]) && peer_closed(peer[1]) && peer_closed(peer[2]));
+    EXPECT(peer_quiet(peer[3]) && peer_quiet(peer[4]) && peer_quiet(peer[5]));
+    EXPECT(flux_pool_take("x.test", pool_port, 0, NULL, 0, PT0 + 1) == NULL);
+    flux_conn_t *y = flux_pool_take("y.test", pool_port, 0, NULL, 0, PT0 + 1);
+    EXPECT(y != NULL);
+    flux_conn_close(y);
+    flux_pool_drop_host("nobody.test", pool_port);                 /* nothing to drop is not an error */
+    EXPECT_EQ(flux_pool_idle_count(), 2);
+
+    /* switching reuse off closes what is kept */
+    EXPECT_EQ(flux_pool_set_idle_ms(0), 0);
+    EXPECT_EQ(flux_pool_idle_count(), 0);
+    EXPECT(peer_closed(peer[4]) && peer_closed(peer[5]));
+    close_all_fds(peer, 7);
+    pool_reset();
+}
+
+/* Threads taking and giving connections to a few servers while another reaps and drops: a connection must never be in
+ * two hands, in the pool and in a hand, or closed while it is held. (The sanitizers do the rest: the suite is also
+ * built with ThreadSanitizer.) */
+#define PT_THREADS 4
+#define PT_ROUNDS  300
+static volatile int pool_stop;
+static volatile int pool_double_owner;
+static volatile int pool_dead_handed;
+
+static void *pool_worker(void *arg) {
+    long id = (long)arg;
+    char host[16];
+    for (int i = 0; i < PT_ROUNDS; i++) {
+        snprintf(host, sizeof host, "t%ld.test", (id + i) % 3);
+        flux_conn_t *c = flux_pool_take(host, pool_port, 0, NULL, 0, PT0);
+        if (!c) c = pool_conn(host, NULL);
+        if (!c) continue;
+        if (c->state != CONN_STATE_READY || c->fd < 0) pool_dead_handed = 1;
+        c->bytes_sent = (uint64_t)id + 1;                          /* mine */
+        sched_yield();
+        if (c->bytes_sent != (uint64_t)id + 1) pool_double_owner = 1;
+        c->bytes_sent = 0;
+        flux_pool_give(c, PT0);
+    }
+    return NULL;
+}
+
+static void *pool_meddler(void *arg) {
+    (void)arg;
+    for (int i = 0; !pool_stop; i++) {
+        if (i % 3 == 0) flux_pool_reap(PT0 + 20000);               /* everything idle has expired */
+        if (i % 7 == 0) flux_pool_drop_host("t1.test", pool_port);
+        (void)flux_pool_idle_count();
+        sched_yield();
+    }
+    return NULL;
+}
+
+static void test_pool_threads(void) {
+    SUITE("connection.c — pool: threads");
+    pool_reset();
+    pool_stop = pool_double_owner = pool_dead_handed = 0;
+    pthread_t w[PT_THREADS], m;
+    pthread_create(&m, NULL, pool_meddler, NULL);
+    for (long i = 0; i < PT_THREADS; i++) pthread_create(&w[i], NULL, pool_worker, (void *)i);
+    for (int i = 0; i < PT_THREADS; i++) pthread_join(w[i], NULL);
+    pool_stop = 1;
+    pthread_join(m, NULL);
+    EXPECT_EQ(pool_double_owner, 0);
+    EXPECT_EQ(pool_dead_handed, 0);
+    EXPECT(flux_pool_idle_count() >= 0 && flux_pool_idle_count() <= FLUX_CONN_POOL_MAX);
+    flux_pool_close_all();
+    EXPECT_EQ(flux_pool_idle_count(), 0);
+    pool_reset();
+}
+
+
 int main(void) {
     printf("\n%s%s FluxDM Phase 1 — Unit Tests%s\n", BOLD, CYAN, RESET);
 
@@ -1194,6 +1665,17 @@ int main(void) {
     test_hostgate_patience();
     test_hostgate_news();
     test_hostgate_threads();
+    pool_listen();
+    test_pool_policy();
+    test_pool_take_give();
+    test_pool_went_stale();
+    test_pool_refusals();
+    test_pool_liveness();
+    test_pool_expiry();
+    test_pool_caps();
+    test_pool_drop_host();
+    test_pool_threads();
+    close(pool_lfd);
 
     print_summary();
     return g_fail > 0 ? 1 : 0;

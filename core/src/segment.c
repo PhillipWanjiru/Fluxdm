@@ -72,6 +72,31 @@ static void seg_close_conn(flux_segment_t *seg) {
     seg->gate = NULL;
 }
 
+/* May the connection be kept for the next request? Whether the server means to go on with it, and whether anything of
+ * the response is left unread, are for the pool to say (flux_pool_give). What is the segment's to say is whether the
+ * body has been read to the very end its framing gives it: a server that says one thing and frames another is not
+ * trusted with a second request, its leftover bytes would be taken for the answer to it. And whether the host would
+ * have it. */
+static int seg_conn_reusable(const flux_segment_t *seg) {
+    if (!seg->conn) return 0;
+    if (seg->chunked ? seg->chunk_state != CH_DONE : seg->body_left != 0) return 0;
+    return flux_seg_host_calm(seg->dl->target.host, seg->dl->target.port, flux_now_ms());
+}
+
+/* Hand the connection to the pool instead of closing it. It leaves this download's epoll set first: from here
+ * on it belongs to nobody, and an event for it must never reach a segment that no longer owns it. */
+static void seg_release_conn(flux_segment_t *seg) {
+    flux_conn_t *c = seg->conn;
+    if (!c) return;
+    if (seg->epoll_events && c->fd >= 0 && seg->epoll_fd >= 0)
+        epoll_ctl(seg->epoll_fd, EPOLL_CTL_DEL, c->fd, NULL);
+    seg->conn         = NULL;
+    seg->epoll_events = 0;
+    flux_gate_release(seg->gate);          /* an idle connection holds no slot */
+    seg->gate = NULL;
+    flux_pool_give(c, flux_now_ms());
+}
+
 /* The server is serving this segment again: forget its earlier refusals. */
 static void seg_clear_refusals(flux_segment_t *seg) {
     seg->refused_since_ms = 0;
@@ -242,7 +267,23 @@ static void seg_note_progress(flux_segment_t *seg) {
 static void seg_fail(flux_segment_t *seg, int fatal, uint32_t delay_ms) {
     uint64_t now = flux_now_ms();
 
+    /* A connection taken from the pool that breaks before the server has said a word was closed by the server while it
+     * sat idle, in the moment between our look at it and our request: nothing could have shown that, and it says
+     * nothing about the download or the server. The request is made again at once on a connection of its own, and no
+     * retry is spent. (A timeout is not this: a server that was reached and said nothing has not closed anything.) */
+    int stale = !fatal && flux_conn_went_stale(seg->conn, flux_last_error());
+
     if (seg_abandon_attempt(seg)) fatal = 1;
+
+    if (stale && !fatal) {
+        seg->no_pool        = 1;
+        seg->retry_delay_ms = 0;
+        seg->retry_at_ms    = now;
+        seg->state          = SEG_RETRYING;
+        flux_log(2, "download %u segment %u: the server had closed the idle connection — using a new one",
+                 seg->dl->id, seg->index);
+        return;
+    }
 
     if (!fatal) {
         seg_note_progress(seg);
@@ -271,6 +312,12 @@ static void seg_fail(flux_segment_t *seg, int fatal, uint32_t delay_ms) {
 }
 
 /* ── Server pushback ──────────────────────────────────────────────────────── */
+
+int flux_seg_host_calm(const char *host, uint16_t port, uint64_t now_ms) {
+    uint32_t limit = 0, active = 0;
+    if (flux_gate_pause_ms(host, port, now_ms) > 0) return 0;
+    return flux_gate_stats(host, port, &limit, &active) < 0 || limit >= HOSTGATE_OPEN;
+}
 
 void flux_seg_report_gate(const char *host, uint16_t port, uint64_t now,
                           const char *why, uint32_t retry_after_ms) {
@@ -302,6 +349,7 @@ void flux_seg_report_gate(const char *host, uint16_t port, uint64_t now,
 static void seg_refused(flux_segment_t *seg, uint32_t retry_after_ms) {
     uint64_t now = flux_now_ms();
     flux_gate_throttled(seg->gate, now, retry_after_ms);       /* needs the slot: before it goes back */
+    flux_pool_drop_host(seg->dl->target.host, seg->dl->target.port);   /* idle connections hold slots it has said it lacks */
     int      fatal = seg_abandon_attempt(seg);
 
     flux_seg_report_gate(seg->dl->target.host, seg->dl->target.port, now, seg->err_msg, retry_after_ms);
@@ -350,7 +398,8 @@ static void seg_refused(flux_segment_t *seg, uint32_t retry_after_ms) {
 
 static void seg_finish(flux_segment_t *seg) {
     if (seg->wbuf_len > 0 && flux_seg_flush(seg) < 0) { seg_fail(seg, 1, 0); return; }
-    seg_close_conn(seg);
+    if (seg_conn_reusable(seg)) seg_release_conn(seg);
+    else                        seg_close_conn(seg);
     free(seg->wbuf);
     seg->wbuf         = NULL;
     seg->state        = SEG_COMPLETE;
@@ -373,6 +422,8 @@ static void seg_restart_from_zero(flux_segment_t *seg) {
     seg->written  = 0;
     seg->wbuf_len = 0;
 }
+
+static void seg_begin_request(flux_segment_t *seg);
 
 int flux_seg_start(flux_segment_t *seg, int epoll_fd) {
     flux_download_t *dl  = seg->dl;
@@ -411,6 +462,20 @@ int flux_seg_start(flux_segment_t *seg, int epoll_fd) {
             flux_set_error(FLUX_ERR_NOMEM, "segment %u: cannot allocate write buffer", seg->index);
             seg_fail(seg, 1, 0);
             return -1;
+        }
+    }
+
+    /* A connection kept from an earlier request to this server saves the connect, the TLS handshake and the slow
+     * start: the one thing that is checked is that its peer has not hung up (flux_pool_take). Not after one that
+     * turned out to be dead, though: the others were idle just as long. */
+    int fresh_only = seg->no_pool;
+    seg->no_pool   = 0;
+    if (!fresh_only && flux_pool_enabled()) {
+        seg->conn = flux_pool_take(dl->target.host, dl->target.port, dl->use_tls,
+                                   dl->addr_len > 0 ? (const struct sockaddr *)&dl->addr : NULL, dl->addr_len, now);
+        if (seg->conn) {
+            seg_begin_request(seg);
+            return seg->state == SEG_ERROR ? -1 : 0;
         }
     }
 
@@ -463,7 +528,7 @@ static void seg_begin_request(flux_segment_t *seg) {
     seg->req_ranged = dl->accept_ranges && !whole_file;
 
     int n = http_build_get(seg->req, sizeof(seg->req), &dl->target,
-                           seg->req_ranged, seg->req_offset, seg->range_end);
+                           seg->req_ranged, seg->req_offset, seg->range_end, flux_pool_enabled());
     if (n < 0) {
         flux_set_error(FLUX_ERR_HTTP_PARSE, "request does not fit its buffer (URL too long)");
         seg_fail(seg, 1, 0);
@@ -766,6 +831,9 @@ static void seg_headers_complete(flux_segment_t *seg) {
             return;
         }
         seg->body_left = r->content_range_end - r->content_range_start + 1u;
+        /* The bytes the server will send are the ones it frames with Content-Length. If it contradicts its own
+         * Content-Range the connection is not reused: what is left on it could not be told from an answer. */
+        if (r->has_content_length && r->content_length != seg->body_left && !r->chunked) seg->conn->keepalive = 0;
     } else {                                      /* 200 */
         if (seg->req_ranged) {
             flux_set_error(FLUX_ERR_HTTP_RANGE, "server ignored the byte-range request (HTTP 200 instead of 206)");

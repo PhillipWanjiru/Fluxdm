@@ -226,7 +226,7 @@ static void test_build_get(void) {
     char buf[2048];
 
     http_url_parse("http://example.com:8080/dir/file.bin?x=1", &u);
-    int n = http_build_get(buf, sizeof buf, &u, 0, 0, 0);
+    int n = http_build_get(buf, sizeof buf, &u, 0, 0, 0, 0);
     EXPECT(n > 0);
     EXPECT_EQ((size_t)n, strlen(buf));
     EXPECT(strncmp(buf, "GET /dir/file.bin?x=1 HTTP/1.1\r\n", 32) == 0);
@@ -238,28 +238,44 @@ static void test_build_get(void) {
     EXPECT(strstr(buf, "Authorization:") == NULL);
     EXPECT(n >= 4 && memcmp(buf + n - 4, "\r\n\r\n", 4) == 0);
 
-    n = http_build_get(buf, sizeof buf, &u, 1, 0, 0);
+    n = http_build_get(buf, sizeof buf, &u, 1, 0, 0, 0);
     EXPECT(strstr(buf, "\r\nRange: bytes=0-0\r\n") != NULL);
-    n = http_build_get(buf, sizeof buf, &u, 1, 1048576, 2097151);
+    n = http_build_get(buf, sizeof buf, &u, 1, 1048576, 2097151, 0);
     EXPECT(strstr(buf, "\r\nRange: bytes=1048576-2097151\r\n") != NULL);
-    n = http_build_get(buf, sizeof buf, &u, 1, 12345, UINT64_MAX);
+    n = http_build_get(buf, sizeof buf, &u, 1, 12345, UINT64_MAX, 0);
     EXPECT(strstr(buf, "\r\nRange: bytes=12345-\r\n") != NULL);
-    n = http_build_get(buf, sizeof buf, &u, 1, 5000000000ULL, 9999999999ULL);
+    n = http_build_get(buf, sizeof buf, &u, 1, 5000000000ULL, 9999999999ULL, 0);
     EXPECT(strstr(buf, "bytes=5000000000-9999999999") != NULL);   /* beyond 32 bits */
 
     /* user:pass@ -> Basic (base64 of "user:p@ss w0rd" = dXNlcjpwQHNzIHcwcmQ=) */
     http_url_parse("http://user:p%40ss%20w0rd@example.com/f", &u);
-    n = http_build_get(buf, sizeof buf, &u, 0, 0, 0);
+    n = http_build_get(buf, sizeof buf, &u, 0, 0, 0, 0);
     EXPECT(strstr(buf, "\r\nAuthorization: Basic dXNlcjpwQHNzIHcwcmQ=\r\n") != NULL);
     EXPECT(strstr(buf, "p%40ss") == NULL && strstr(buf, "w0rd\r\n") == NULL);   /* never in clear */
 
     http_url_parse("http://example.com/f", &u);
-    EXPECT_EQ(http_build_get(buf, 20, &u, 0, 0, 0), -1);              /* does not fit */
-    EXPECT(http_build_get(buf, sizeof buf, &u, 0, 0, 0) > 0);
+    EXPECT_EQ(http_build_get(buf, 20, &u, 0, 0, 0, 0), -1);              /* does not fit */
+    EXPECT(http_build_get(buf, sizeof buf, &u, 0, 0, 0, 0) > 0);
 
     http_url_parse("http://[::1]:8080/f", &u);
-    n = http_build_get(buf, sizeof buf, &u, 0, 0, 0);
+    n = http_build_get(buf, sizeof buf, &u, 0, 0, 0, 0);
     EXPECT(strstr(buf, "\r\nHost: [::1]:8080\r\n") != NULL);
+
+    /* reuse: the connection is meant to be kept, so the request does not announce that it will be closed */
+    http_url_parse("http://example.com:8080/dir/file.bin", &u);
+    n = http_build_get(buf, sizeof buf, &u, 1, 100, 199, 1);
+    EXPECT(n > 0 && (size_t)n == strlen(buf));
+    EXPECT(strstr(buf, "Connection:") == NULL);
+    EXPECT(strstr(buf, "\r\nRange: bytes=100-199\r\n") != NULL);
+    EXPECT(strstr(buf, "\r\nHost: example.com:8080\r\n") != NULL);
+    EXPECT(strstr(buf, "\r\nAccept-Encoding: identity\r\n") != NULL);
+    EXPECT(n >= 4 && memcmp(buf + n - 4, "\r\n\r\n", 4) == 0);
+    int with_reuse = n;
+    n = http_build_get(buf, sizeof buf, &u, 1, 100, 199, 0);
+    EXPECT(strstr(buf, "\r\nConnection: close\r\n") != NULL);
+    EXPECT_EQ((size_t)(n - with_reuse), strlen("Connection: close\r\n"));    /* the one line is the whole difference */
+    EXPECT_EQ(http_build_get(buf, (size_t)with_reuse, &u, 1, 100, 199, 1), -1);    /* one byte short of fitting */
+    EXPECT_EQ(http_build_get(buf, (size_t)with_reuse + 1, &u, 1, 100, 199, 1), with_reuse);
 }
 
 /* ── Response head parser ─────────────────────────────────────────────────── */
@@ -522,6 +538,137 @@ static void test_read_head(void) {
     EXPECT_EQ(flux_http_read_head(&c, &r), 1);
     EXPECT_EQ(r.content_length, 2);
     EXPECT_EQ(flux_conn_buffered(&c), 2);
+    free(c.rbuf);
+}
+
+/* ── Keep-Alive hints ─────────────────────────────────────────────────────── */
+#define KA(v) (parse(&r, "HTTP/1.1 200 OK\r\nKeep-Alive: " v "\r\n\r\n") > 0)
+
+static void test_keepalive_hints(void) {
+    SUITE("http_parse_head: Keep-Alive timeout and max");
+    http_response_t r;
+
+    EXPECT(parse(&r, "HTTP/1.1 200 OK\r\n\r\n") > 0);
+    EXPECT_EQ(r.has_keepalive_timeout + r.has_keepalive_max, 0);                 /* no header, no hint */
+
+    EXPECT(KA("timeout=5, max=1000"));
+    EXPECT_EQ(r.has_keepalive_timeout, 1);  EXPECT_EQ(r.keepalive_timeout_s, 5);
+    EXPECT_EQ(r.has_keepalive_max, 1);      EXPECT_EQ(r.keepalive_max, 1000);
+
+    /* order, spacing and case do not matter; a value may be quoted */
+    EXPECT(KA("max=7,timeout=2"));
+    EXPECT_EQ(r.keepalive_timeout_s, 2);    EXPECT_EQ(r.keepalive_max, 7);
+    EXPECT(KA("  TIMEOUT = 30  ,  Max = 0 "));
+    EXPECT_EQ(r.has_keepalive_timeout, 1);  EXPECT_EQ(r.keepalive_timeout_s, 30);
+    EXPECT_EQ(r.has_keepalive_max, 1);      EXPECT_EQ(r.keepalive_max, 0);       /* "the last response": a value, not "absent" */
+    EXPECT(KA("timeout=\"15\""));
+    EXPECT_EQ(r.has_keepalive_timeout, 1);  EXPECT_EQ(r.keepalive_timeout_s, 15);
+    EXPECT(parse(&r, "HTTP/1.1 200 OK\r\nkeep-alive: timeout=3\r\n\r\n") > 0);
+    EXPECT_EQ(r.keepalive_timeout_s, 3);
+
+    /* one of the two alone */
+    EXPECT(KA("timeout=5"));
+    EXPECT_EQ(r.has_keepalive_timeout, 1);  EXPECT_EQ(r.has_keepalive_max, 0);
+    EXPECT(KA("max=100"));
+    EXPECT_EQ(r.has_keepalive_timeout, 0);  EXPECT_EQ(r.has_keepalive_max, 1);
+    EXPECT(KA("timeout=0"));
+    EXPECT_EQ(r.has_keepalive_timeout, 1);  EXPECT_EQ(r.keepalive_timeout_s, 0);
+
+    /* names it does not know are skipped, the ones it does are still read */
+    EXPECT(KA("foo=bar, timeout=9, baz, extra=\"1,2\""));
+    EXPECT_EQ(r.has_keepalive_timeout, 1);  EXPECT_EQ(r.keepalive_timeout_s, 9);
+
+    /* what is not a number is no hint: nothing is guessed */
+    const char *junk[] = { "timeout=abc", "timeout=-1", "timeout=", "timeout", "=5", ",,,", "", "timeout=5x",
+                           "timeout=1.5", "timeout=+3", "max=0x10", "max=99999999999999999999999" };
+    int none = 1;
+    for (size_t i = 0; i < sizeof junk / sizeof junk[0]; i++) {
+        char head[160];
+        snprintf(head, sizeof head, "HTTP/1.1 200 OK\r\nKeep-Alive: %s\r\n\r\n", junk[i]);
+        if (parse(&r, head) <= 0 || r.has_keepalive_timeout || r.has_keepalive_max) { none = 0; printf("    (%s)\n", junk[i]); }
+    }
+    EXPECT(none);
+
+    /* huge values are capped, never wrapped round to something small */
+    EXPECT(KA("timeout=999999999999, max=99999999999"));
+    EXPECT_EQ(r.keepalive_timeout_s, 86400);
+    EXPECT_EQ(r.keepalive_max, 1000000000);
+
+    /* the hint changes nothing about whether the connection persists */
+    EXPECT(parse(&r, "HTTP/1.1 200 OK\r\nConnection: close\r\nKeep-Alive: timeout=5\r\n\r\n") > 0);
+    EXPECT_EQ(r.keepalive, 0);
+    EXPECT_EQ(r.has_keepalive_timeout, 1);
+    EXPECT(parse(&r, "HTTP/1.0 200 OK\r\nKeep-Alive: timeout=5\r\n\r\n") > 0);
+    EXPECT_EQ(r.keepalive, 0);                                                   /* HTTP/1.0 keeps only when it says Connection: keep-alive */
+
+    /* one framing, or two: a message that has both is not trusted with a second request */
+    EXPECT(parse(&r, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n") > 0);
+    EXPECT_EQ(r.keepalive, 1);
+    EXPECT(parse(&r, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n") > 0);
+    EXPECT_EQ(r.keepalive, 1);  EXPECT_EQ(r.chunked, 1);
+    EXPECT(parse(&r, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n") > 0);
+    EXPECT_EQ(r.keepalive, 0);  EXPECT_EQ(r.chunked, 1);                         /* the chunks decide the framing, the connection is closed after it */
+    EXPECT(parse(&r, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: gzip, chunked\r\n\r\n") > 0);
+    EXPECT_EQ(r.keepalive, 0);                                                   /* in either order */
+    EXPECT(parse(&r, "HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n") > 0);
+    EXPECT_EQ(r.keepalive, 0);                                                   /* even when it asks to be kept */
+
+    /* every prefix of a head that carries the header is incomplete, never a crash (the loop must always advance) */
+    const char *ok = "HTTP/1.1 200 OK\r\nKeep-Alive: timeout=5, max=1000, =, ,x,\"\r\nContent-Length: 1\r\n\r\n";
+    int prefixes_ok = 1;
+    for (size_t i = 0; i < strlen(ok); i++)
+        if (http_parse_head(&r, ok, i) != 0) { prefixes_ok = 0; break; }
+    EXPECT(prefixes_ok);
+    EXPECT_EQ((size_t)http_parse_head(&r, ok, strlen(ok)), strlen(ok));
+}
+#undef KA
+
+/* What the connection is told about itself when its response head has been read */
+static void test_read_head_connection_fields(void) {
+    SUITE("flux_http_read_head: what the connection learns");
+    flux_conn_t c;
+    http_response_t r;
+
+    conn_init(&c);
+    conn_feed(&c, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    EXPECT_EQ(flux_http_read_head(&c, &r), 1);
+    EXPECT_EQ(c.keepalive, 1);
+    EXPECT_EQ(c.idle_hint_ms, 0);                      /* the server gave no time: ours applies */
+    EXPECT_EQ(c.requests_left, UINT32_MAX);            /* ...and no limit on the requests */
+    free(c.rbuf);
+
+    conn_init(&c);
+    conn_feed(&c, "HTTP/1.1 200 OK\r\nKeep-Alive: timeout=5, max=100\r\nContent-Length: 0\r\n\r\n");
+    EXPECT_EQ(flux_http_read_head(&c, &r), 1);
+    EXPECT_EQ(c.keepalive, 1);
+    EXPECT_EQ(c.idle_hint_ms, 5000);
+    EXPECT_EQ(c.requests_left, 100);
+    free(c.rbuf);
+
+    /* "timeout=0" is not "no hint": the server will close at once */
+    conn_init(&c);
+    conn_feed(&c, "HTTP/1.1 200 OK\r\nKeep-Alive: timeout=0, max=0\r\nContent-Length: 0\r\n\r\n");
+    EXPECT_EQ(flux_http_read_head(&c, &r), 1);
+    EXPECT_EQ(c.idle_hint_ms, 1);
+    EXPECT_EQ(c.requests_left, 0);
+    free(c.rbuf);
+
+    conn_init(&c);
+    conn_feed(&c, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    EXPECT_EQ(flux_http_read_head(&c, &r), 1);
+    EXPECT_EQ(c.keepalive, 0);
+    free(c.rbuf);
+
+    /* the final response counts, not the interim ones before it; and nothing is recorded before it is complete */
+    conn_init(&c);
+    conn_feed(&c, "HTTP/1.1 100 Continue\r\nKeep-Alive: timeout=1\r\n\r\nHTTP/1.1 200 OK\r\nKeep-Alive: timeout=9\r\nContent-Le");
+    c.keepalive = 0; c.idle_hint_ms = 77; c.requests_left = 77;
+    EXPECT_EQ(flux_http_read_head(&c, &r), 0);
+    EXPECT(c.keepalive == 0 && c.idle_hint_ms == 77 && c.requests_left == 77);
+    conn_feed(&c, "ngth: 0\r\n\r\n");
+    EXPECT_EQ(flux_http_read_head(&c, &r), 1);
+    EXPECT_EQ(c.keepalive, 1);
+    EXPECT_EQ(c.idle_hint_ms, 9000);
     free(c.rbuf);
 }
 
@@ -840,6 +987,8 @@ int main(void) {
     test_build_get();
     test_parse_head();
     test_read_head();
+    test_keepalive_hints();
+    test_read_head_connection_fields();
     test_frame_encode();
     test_frame_reader();
     test_wire_layout();

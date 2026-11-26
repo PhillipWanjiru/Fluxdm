@@ -350,7 +350,7 @@ static size_t base64_encode(const char *in, size_t len, char *out, size_t cap) {
 }
 
 int http_build_get(char *buf, size_t cap, const http_url_t *u,
-                   int ranged, uint64_t first, uint64_t last) {
+                   int ranged, uint64_t first, uint64_t last, int reuse) {
     char host[320];
     if (http_host_header(u, host, sizeof(host)) < 0) return -1;
 
@@ -376,10 +376,9 @@ int http_build_get(char *buf, size_t cap, const http_url_t *u,
         "User-Agent: " HTTP_USER_AGENT "\r\n"
         "Accept: */*\r\n"
         "Accept-Encoding: identity\r\n"
-        "%s%s"
-        "Connection: close\r\n"
+        "%s%s%s"
         "\r\n",
-        u->path, host, auth, range);
+        u->path, host, auth, range, reuse ? "" : "Connection: close\r\n");
     return (n < 0 || (size_t)n >= cap) ? -1 : n;
 }
 
@@ -426,6 +425,38 @@ static int list_has_token(const char *v, size_t len, const char *tok) {
         while (i < len && v[i] != ',') i++;               /* skip parameters */
     }
     return 0;
+}
+
+/* "Keep-Alive: timeout=5, max=1000": a comma-separated list of name=value pairs, a value possibly quoted. Names it
+ * does not know are skipped. */
+static void parse_keepalive_params(http_response_t *r, const char *v, size_t len) {
+    size_t i = 0;
+    while (i < len) {
+        while (i < len && (v[i] == ' ' || v[i] == '\t' || v[i] == ',')) i++;
+        size_t ks = i;
+        while (i < len && v[i] != '=' && v[i] != ',') i++;
+        size_t ke = i;
+        while (ke > ks && (v[ke - 1] == ' ' || v[ke - 1] == '\t')) ke--;
+
+        size_t vs = i, ve = i;
+        if (i < len && v[i] == '=') {
+            vs = ++i;
+            while (i < len && v[i] != ',') i++;
+            ve = i;
+            while (vs < ve && (v[vs] == ' ' || v[vs] == '\t')) vs++;
+            while (ve > vs && (v[ve - 1] == ' ' || v[ve - 1] == '\t')) ve--;
+            if (ve - vs >= 2 && v[vs] == '"' && v[ve - 1] == '"') { vs++; ve--; }
+        }
+
+        uint64_t n;
+        if (name_is(v + ks, ke - ks, "timeout") && parse_u64(v + vs, ve - vs, &n) == 0) {
+            r->has_keepalive_timeout = 1;
+            r->keepalive_timeout_s   = n > 86400 ? 86400 : (uint32_t)n;
+        } else if (name_is(v + ks, ke - ks, "max") && parse_u64(v + vs, ve - vs, &n) == 0) {
+            r->has_keepalive_max = 1;
+            r->keepalive_max     = n > 1000000000u ? 1000000000u : (uint32_t)n;
+        }
+    }
 }
 
 /* One Content-Range value (RFC 9110 section 14.4), as it was written. */
@@ -568,6 +599,8 @@ int http_parse_head(http_response_t *r, const char *buf, size_t len) {
             } else if (name_is(name, nlen, "connection")) {
                 if (list_has_token(v, vlen, "close"))      conn_close = 1;
                 if (list_has_token(v, vlen, "keep-alive")) conn_keepalive = 1;
+            } else if (name_is(name, nlen, "keep-alive")) {
+                parse_keepalive_params(r, v, vlen);
             } else if (name_is(name, nlen, "accept-ranges")) {
                 r->accept_ranges = list_has_token(v, vlen, "bytes") ? 1 : 0;
             } else if (name_is(name, nlen, "retry-after")) {
@@ -598,6 +631,9 @@ int http_parse_head(http_response_t *r, const char *buf, size_t len) {
     }
 
     r->keepalive = (r->version_minor >= 1) ? (uint8_t)!conn_close : (uint8_t)conn_keepalive;
+    /* Two framings for one body (RFC 9112 6.3): the chunks win, but a message like that may be an attempt at response
+     * splitting, and nothing that follows it on the connection can be trusted. */
+    if (r->chunked && r->has_content_length) r->keepalive = 0;
     return (int)end;
 }
 
@@ -614,6 +650,11 @@ int flux_http_read_head(flux_conn_t *conn, http_response_t *out) {
          * one on the same connection: skip them. 101 cannot be answered to a GET
          * and is handed up as an error. */
         if (out->status >= 100 && out->status < 200 && out->status != 101) continue;
+
+        conn->keepalive     = out->keepalive;
+        conn->idle_hint_ms  = !out->has_keepalive_timeout ? 0
+                            : out->keepalive_timeout_s ? out->keepalive_timeout_s * 1000u : 1u;   /* 0 s: "no time at all" */
+        conn->requests_left = out->has_keepalive_max ? out->keepalive_max : UINT32_MAX;
         return 1;
     }
 }

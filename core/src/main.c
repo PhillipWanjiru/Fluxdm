@@ -5,9 +5,11 @@
  *
  * Usage:
  *   fluxdm-core [--sock <path>] [--limit <bytes_per_sec>] [--log <0|1|2>]
- *               [--patience <seconds>] [--max-downloads <n>] [--no-seccomp]
+ *               [--patience <seconds>] [--max-downloads <n>] [--idle-timeout <seconds>]
+ *               [--no-seccomp]
  */
 
+#include "../include/connection.h"
 #include "../include/downloader.h"
 #include "../include/errors.h"
 #include "../include/hostgate.h"
@@ -74,6 +76,8 @@ typedef struct {
     int         patience_set;    /* --patience was given     */
     uint32_t    patience_ms;
     int         max_downloads;   /* 0 = the default (FLUX_ACTIVE_DEFAULT) */
+    int         idle_set;        /* --idle-timeout was given */
+    uint32_t    idle_ms;
     int         seccomp;         /* install the system call filter (default) */
 } flux_args_t;
 
@@ -90,11 +94,16 @@ static void usage(FILE *out) {
         "                        it fails, 0 = fail at the first refusal (default 300)\n"
         "  --max-downloads <n>   Most downloads that may be starting or running at once, 1 to %d\n"
         "                        (default %d); a START or RESUME past it is refused\n"
+        "  --idle-timeout <seconds>\n"
+        "                        How long a connection is kept for the next request to the same\n"
+        "                        server, 0 to %d; 0 = never reuse one (default %d). A server's own\n"
+        "                        Keep-Alive timeout, when shorter, wins\n"
         "  --no-seccomp          Do not install the system call filter that refuses exec, ptrace,\n"
         "                        namespaces, mounts, modules and the like (also FLUXDM_NO_SECCOMP=1).\n"
         "                        no_new_privs stays on either way\n"
         "  --version             Print the version and exit\n"
-        "  --help                Show this message\n", FLUXDM_VERSION, FLUX_ACTIVE_CEILING, FLUX_ACTIVE_DEFAULT);
+        "  --help                Show this message\n", FLUXDM_VERSION, FLUX_ACTIVE_CEILING, FLUX_ACTIVE_DEFAULT,
+        FLUX_CONN_IDLE_CEILING_S, FLUX_CONN_IDLE_DEFAULT_S);
 }
 
 /* A plain decimal number: no sign, no blanks, no trailing junk, no empty string
@@ -143,6 +152,14 @@ static int parse_args(int argc, char **argv, flux_args_t *args) {
                 return -1;
             }
             args->max_downloads = (int)v;
+        } else if (strcmp(a, "--idle-timeout") == 0 && has_value) {
+            unsigned long long v;
+            if (parse_uint(argv[++i], &v) < 0 || v > FLUX_CONN_IDLE_CEILING_S) {
+                fprintf(stderr, "fluxdm-core: bad --idle-timeout value (seconds, 0 to %d)\n", FLUX_CONN_IDLE_CEILING_S);
+                return -1;
+            }
+            args->idle_set = 1;
+            args->idle_ms  = (uint32_t)(v * 1000u);
         } else if (strcmp(a, "--sock") == 0 && has_value) {
             args->sock_path = argv[++i];
         } else if (strcmp(a, "--no-seccomp") == 0) {
@@ -196,6 +213,10 @@ int main(int argc, char **argv) {
     if (args.log_level > 0) print_banner(sock_path);
 
     if (args.patience_set) flux_gate_set_patience_ms(args.patience_ms);
+    if (args.idle_set && flux_pool_set_idle_ms(args.idle_ms) == 0) {
+        if (args.idle_ms) flux_log(1, "idle connections are kept for %u s for the next request", (unsigned)(args.idle_ms / 1000u));
+        else              flux_log(1, "connection reuse is off");
+    }
     raise_fd_limit();
     signal(SIGPIPE, SIG_IGN);                   /* broken pipes are reported through return codes */
     enter_sandbox(args.seccomp);                /* before the first thread, and before anything from outside is read */
@@ -231,6 +252,7 @@ int main(int argc, char **argv) {
 
     flux_log(1, "shutting down...");
     flux_registry_destroy(&g_registry);         /* stops every download, keeping partial files and resume state */
+    flux_pool_close_all();                      /* ...and says goodbye to the servers it was keeping connections for */
     flux_ipc_server_close(&g_ipc_server);
     flux_log(1, "goodbye.");
 

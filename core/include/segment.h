@@ -93,6 +93,8 @@ typedef struct flux_segment {
     uint64_t     throttle_until_ms;
     uint64_t     last_flush_ms;
     uint8_t      pump_again;    /* read budget ran out: pump again next loop turn */
+    uint8_t      no_pool;       /* the next attempt opens a new connection: the pool's last one had been closed by the
+                                 * server, and the rest of what the pool holds for the host is probably no better */
 
     /* Speed sampling */
     uint64_t     speed_sample_bytes;
@@ -136,6 +138,11 @@ flux_segment_t *flux_seg_new(struct flux_download *dl, uint8_t index,
  * connection right now" (the segment then waits in SEG_RETRYING for a free
  * slot) — and -1 when it failed permanently. */
 int  flux_seg_start(flux_segment_t *seg, int epoll_fd);
+
+/* May a connection to host:port that has just finished a response be kept idle for the next request? Not while
+ * the host is rationing connections or has asked for a pause: an idle connection holds one of the slots it has said it
+ * cannot spare, and the connections it let through are the ones to give back. */
+int flux_seg_host_calm(const char *host, uint16_t port, uint64_t now_ms);
 
 /* Tell the user what the host's connection gate has learnt (flux_gate_news): that
  * the host has started refusing connections — `why` is the refusal ("HTTP 429 Too

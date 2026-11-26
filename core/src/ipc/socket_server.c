@@ -4,6 +4,7 @@
 
 #include "socket_server.h"
 #include "sock_path.h"
+#include "../../include/connection.h"
 #include "../../include/errors.h"
 #include "../../include/util.h"
 #include <errno.h>
@@ -627,6 +628,7 @@ int flux_ipc_server_run(flux_ipc_server_t *srv) {
         uint64_t now = flux_now_ms();
         if (now - last_reap >= FLUX_IPC_REAP_MS) {
             flux_registry_reap(srv->registry, now);
+            flux_pool_reap(now);                 /* idle connections that have outlived their time */
             last_reap = now;
         }
     }

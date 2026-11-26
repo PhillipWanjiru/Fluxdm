@@ -50,6 +50,14 @@ typedef struct http_response {
 
     uint8_t  chunked;                   /* Transfer-Encoding: chunked     */
     uint8_t  keepalive;                 /* connection may be reused       */
+
+    /* Keep-Alive: timeout=5, max=1000 (RFC 2068 section 19.7.1.1: long obsolete, and still what Apache and many
+     * others send). The first says how long the server leaves an idle connection open, the second how many more
+     * requests it will take on this one. Both are hints from the server, so both are capped to what is sane. */
+    uint8_t  has_keepalive_timeout;
+    uint8_t  has_keepalive_max;
+    uint32_t keepalive_timeout_s;       /* at most 86400                                               */
+    uint32_t keepalive_max;             /* at most 10^9; 0 means this response is the last the server will give */
     uint8_t  accept_ranges;             /* 1 if the server supports ranges */
     uint32_t retry_after_s;             /* Retry-After in seconds, 0 = none */
 
@@ -101,10 +109,12 @@ int  http_host_header(const http_url_t *u, char *out, size_t cap);
 
 /* Build a GET request. When `ranged`, a Range header is added:
  * bytes=first-last, or bytes=first- when last == UINT64_MAX.
- * Always asks for identity encoding and Connection: close.
+ * Always asks for identity encoding. `reuse` says whether the connection may be kept for another request: HTTP/1.1
+ * connections are persistent unless a side says otherwise, so with reuse the request says nothing about it; without,
+ * it says Connection: close.
  * Returns the request length, or -1 if it does not fit in `cap`. */
 int  http_build_get(char *buf, size_t cap, const http_url_t *u,
-                    int ranged, uint64_t first, uint64_t last);
+                    int ranged, uint64_t first, uint64_t last, int reuse);
 
 /* ── Responses ────────────────────────────────────────────────────────────── */
 
@@ -115,7 +125,10 @@ int  http_build_get(char *buf, size_t cap, const http_url_t *u,
 int  http_parse_head(http_response_t *r, const char *buf, size_t len);
 
 /* Parse a head from the connection's read buffer and consume exactly the
- * head, leaving any body bytes buffered. 1 = done, 0 = incomplete, -1 = error. */
+ * head, leaving any body bytes buffered. 1 = done, 0 = incomplete, -1 = error.
+ * On 1 the connection is also told what the response says about keeping it (keepalive, idle_hint_ms and
+ * requests_left, see connection.h): whether it may go back to the pool is the pool's decision, made once the body
+ * has been read to its end. */
 int  flux_http_read_head(flux_conn_t *conn, http_response_t *out);
 
 /* Same as flux_http_read_head(); kept under its original name. */

@@ -465,6 +465,12 @@ class Core:
         self.conns.append(c)
         return c
 
+    def cpu_seconds(self):
+        """CPU time (user + system, all threads) the core has used so far."""
+        with open(f"/proc/{self.pid}/stat") as f:
+            fields = f.read().rsplit(")", 1)[1].split()           # after "pid (comm)": state is fields[0]
+        return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+
     @property
     def pid(self):
         return self.proc.pid
@@ -476,6 +482,34 @@ class Core:
         try:
             return len(os.listdir(f"/proc/{self.proc.pid}/fd"))
         except OSError:
+            return -1
+
+    def site_sockets(self, site):
+        """How many of the core's open descriptors are TCP connections to `site` (or to a port), in any state: the
+        connections the core is holding, in use or idle. -1 if /proc cannot be read."""
+        port = getattr(site, "port", site)
+        pid = self.proc.pid
+        inodes = set()
+        try:
+            for fam in ("tcp", "tcp6"):                                 # no tcp6 where IPv6 is off
+                try:
+                    lines = Path(f"/proc/{pid}/net/{fam}").read_text().splitlines()[1:]
+                except OSError:
+                    continue
+                for line in lines:
+                    f = line.split()
+                    if int(f[2].rsplit(":", 1)[1], 16) == port:         # the far end is the site: ours, not its own
+                        inodes.add(f[9])
+            n = 0
+            for fd in os.listdir(f"/proc/{pid}/fd"):
+                try:
+                    target = os.readlink(f"/proc/{pid}/fd/{fd}")
+                except OSError:
+                    continue
+                if target.startswith("socket:[") and target[8:-1] in inodes:
+                    n += 1
+            return n
+        except (OSError, IndexError, ValueError):
             return -1
 
     def thread_count(self):
@@ -611,7 +645,12 @@ class Site:
     Behaviour is per path ("/name") through set(path, **opts), with defaults
     from the constructor. Options:
       ranges      honour Range (206) — False: always 200 with the whole body
-      keepalive   HTTP/1.1 persistent connections
+      keepalive   HTTP/1.1 persistent connections (the default is off; FLUXTEST_KEEPALIVE=1 in the environment turns
+                  it on for every site, which runs a whole suite with connection reuse in play)
+      idle_timeout  close a persistent connection that has been idle this many seconds, as a real server does
+      ka_hint     a Keep-Alive header to send with the file ("timeout=2, max=100")
+      trailing    bytes written after the body, which the response does not announce (a server that sends more than
+                  it said); trailing_delay waits this many seconds first
       head        "ok" | "drop" (close without answering) | "405"
       chunk,delay sleep `delay` seconds after every `chunk` bytes (throttle)
       chunked     answer GET with Transfer-Encoding: chunked (no Content-Length)
@@ -623,7 +662,10 @@ class Site:
       status_after ... skipping the first K requests (1 = let the probe through)
       script      one entry per request to this path, in the order the requests arrive (the
                   probe is #0): None = serve normally, (code, retry_after|None) = answer with
-                  that status, ("reset", N) = reset the connection after N body bytes. Requests
+                  that status, ("reset", N) = reset the connection after N body bytes,
+                  ("drop",) = read the request and close the connection without a word,
+                  ("cut", N) = send the first N bytes of the response head and reset,
+                  ("hold", N) = stall the body after N bytes until site.release is set. Requests
                   past the end of the list are served normally.
       max_active  serve at most N GETs at the same time; the rest get `limit_status`
                   ((code, retry_after|None), default (429, None)) — a connection cap.
@@ -635,23 +677,32 @@ class Site:
       reset_after reset the connection after N body bytes ...
       reset_times ... on the first K matching requests (default 1)
       hold_after  stall the body after N bytes until site.release is set
+      overshoot   answer a ranged GET with this many bytes more than it asked for (Content-Range and
+                  Content-Length both say so): a server that sends more than was wanted
+      pad         announce this many bytes more in a 206's Content-Length than its Content-Range covers, and
+                  send them: a server whose two framings disagree
+      late        send the extra bytes (overshoot, pad, the last chunk of a chunked body) this many seconds
+                  after the rest, so that a client that has read everything it asked for has not yet seen them
       crange      a function (first, last, size) -> the Content-Range value to send on a 206, for servers that
                   get it wrong; default "bytes first-last/size"
       etag        override ETag ("" = send none); default derives from size+mtime
       last_modified  True/False (default True)
     """
 
-    DEFAULTS = dict(ranges=True, keepalive=False, head="ok", chunk=65536, delay=0.0,
+    DEFAULTS = dict(ranges=True, keepalive=bool(os.environ.get("FLUXTEST_KEEPALIVE")), head="ok", chunk=65536, delay=0.0,
                     chunked=False, no_length=False, auth=None, redirect=None, status=None,
                     status_times=None, status_after=0, reset_after=None, reset_times=1,
                     hold_after=None, etag=None, last_modified=True, crange=None,
-                    max_active=None, limit_status=(429, None), limit_delay=0.0, script=None)
+                    max_active=None, limit_status=(429, None), limit_delay=0.0, script=None,
+                    idle_timeout=None, ka_hint=None, trailing=None, trailing_delay=0.0, overshoot=0, pad=0, late=0.0)
 
     def __init__(self, root, tls=None, **defaults):
         self.root = Path(root)
         self.defaults = dict(self.DEFAULTS, **defaults)
         self.routes: dict[str, dict] = {}
-        self.log: list[list] = []                  # [method, path, range, status, bytes sent, start time, user agent]
+        # [method, path, range, status, bytes sent, start time, user agent, connection number, request number on that
+        #  connection, the request's Connection header]
+        self.log: list[list] = []
         self.status_done: dict[str, int] = {}
         self.seen: dict[str, int] = {}             # requests per path while a `status` rule is set
         self.script_pos: dict[str, int] = {}       # requests per path while a `script` is set
@@ -702,6 +753,14 @@ class Site:
         with self.lock:
             return len(self.log)
 
+    def conn_requests(self, since=0):
+        """{connection number: requests it carried} for the log entries from index `since`."""
+        with self.lock:
+            out = {}
+            for r in self.log[since:]:
+                out[r[7]] = out.get(r[7], 0) + 1
+            return out
+
     def requests(self, path=None, method=None):
         with self.lock:
             return [r for r in self.log
@@ -721,17 +780,22 @@ class Site:
                 pass
 
             def setup(self):
+                self.timeout = site.defaults["idle_timeout"]           # StreamRequestHandler applies it to the socket
                 super().setup()
                 with site.lock:
                     site.conn_count += 1
+                    self.conn_id = site.conn_count
+                self.req_n = 0                                         # requests served on this connection so far
 
             def _begin(self, path):
                 """Log entries are created when a request STARTS, so their order is the
                 order requests arrived in, and a snapshot of log_len() separates 'before'
                 from 'after' even for requests that are still being served."""
+                self.req_n += 1
                 with site.lock:
                     self._entry = [self.command, path, self.headers.get("Range"), "pending", 0,
-                                   time.monotonic(), self.headers.get("User-Agent")]
+                                   time.monotonic(), self.headers.get("User-Agent"),
+                                   self.conn_id, self.req_n, self.headers.get("Connection")]
                     site.log.append(self._entry)
 
             def _record(self, status, sent=0):
@@ -809,7 +873,15 @@ class Site:
                         i = site.script_pos.get(path, 0)
                         site.script_pos[path] = i + 1
                     step = o["script"][i] if i < len(o["script"]) else None
-                    if step is not None and step[0] != "reset":
+                    if step is not None and step[0] == "drop":
+                        self.close_connection = True
+                        self._record("drop")
+                        try:
+                            self.connection.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+                        return
+                    if step is not None and step[0] not in ("reset", "cut", "hold"):
                         code, retry_after = step
                         hdrs = [("Content-Length", "0")]
                         if retry_after is not None:
@@ -868,7 +940,7 @@ class Site:
                     return
 
                 rng = self.headers.get("Range")
-                start, end, code = 0, size - 1, 200
+                start, end, code, over = 0, size - 1, 200, 0
                 if o["ranges"] and rng and rng.startswith("bytes="):
                     a, _, b = rng[6:].partition("-")
                     try:
@@ -884,7 +956,11 @@ class Site:
                                           ("Content-Length", "0")], o)
                         return
                     code = 206
+                    if o["overshoot"]:
+                        new_end = min(end + o["overshoot"], size - 1)
+                        over, end = new_end - end, new_end
                 length = end - start + 1
+                pad = o["pad"] if code == 206 and not o["chunked"] else 0
 
                 self.send_response(code)
                 for k, v in common:
@@ -897,13 +973,28 @@ class Site:
                 elif o["no_length"]:
                     pass
                 else:
-                    self.send_header("Content-Length", str(length))
+                    self.send_header("Content-Length", str(length + pad))
                 persistent = o["keepalive"] and not o["no_length"]
                 self.send_header("Connection", "keep-alive" if persistent else "close")
+                if persistent and o["ka_hint"]:
+                    self.send_header("Keep-Alive", o["ka_hint"])
+                if step is not None and step[0] == "cut":                    # part of the head, then the connection resets
+                    self._headers_buffer.append(b"\r\n")
+                    head = b"".join(self._headers_buffer)
+                    self._headers_buffer = []
+                    try:
+                        self.wfile.write(head[:step[1]])
+                        self.wfile.flush()
+                    except OSError:
+                        pass
+                    self._reset()
+                    self._record(f"{code}-cut", step[1])
+                    return
                 self.end_headers()
                 if not persistent:
                     self.close_connection = True
 
+                hold_at = step[1] if step is not None and step[0] == "hold" else o["hold_after"]
                 reset_at = o["reset_after"]            # None = never
                 forced_reset = step is not None and step[0] == "reset"
                 if forced_reset:
@@ -915,8 +1006,16 @@ class Site:
                         f.seek(start)
                         left = length
                         csize = 0
+                        ended = False                              # chunked: the last chunk has been written
+                        junk_sent = False                          # `trailing` went out with the last block
                         while left > 0:
-                            blk = f.read(min(o["chunk"], left))
+                            n = min(o["chunk"], left)
+                            if over and o["late"]:
+                                if left > over:
+                                    n = min(n, left - over)            # what was asked for ends on a block's end
+                                elif left == over:
+                                    time.sleep(o["late"])              # ...and the rest comes a while after it
+                            blk = f.read(n)
                             if not blk:
                                 break
                             if reset_at is not None and sent + len(blk) > reset_at:
@@ -937,18 +1036,40 @@ class Site:
                             if o["chunked"]:
                                 # awkward sizes + a chunk extension, to exercise the decoder
                                 csize = (csize % 3) + 1
-                                for part in _split(blk, csize):
-                                    self.wfile.write(b"%x;x=1\r\n" % len(part) + part + b"\r\n")
+                                parts = _split(blk, csize)
+                                for i, part in enumerate(parts):
+                                    data = b"%x;x=1\r\n" % len(part) + part + b"\r\n"
+                                    if left == len(blk) and i == len(parts) - 1:     # the end of the body goes out with its last bytes
+                                        if o["late"]:                                 # ...or, for `late`, a while after them
+                                            self.wfile.write(data)
+                                            time.sleep(o["late"])
+                                            data = b""
+                                        data += b"0\r\nX-Trailer: 1\r\n\r\n"
+                                        ended = True
+                                    self.wfile.write(data)
                             else:
-                                self.wfile.write(blk)
+                                out = blk
+                                if o["trailing"] is not None and not o["trailing_delay"] and left == len(blk):
+                                    out = blk + o["trailing"]              # with the last bytes: no gap for a reader to fall into
+                                    junk_sent = True
+                                self.wfile.write(out)
                             left -= len(blk)
                             sent += len(blk)
-                            if o["hold_after"] is not None and sent >= o["hold_after"]:
+                            if hold_at is not None and sent >= hold_at:
                                 site.release.wait(60)
                             if o["delay"]:
                                 time.sleep(o["delay"])
-                        if o["chunked"]:
+                        if o["chunked"] and not ended:
                             self.wfile.write(b"0\r\nX-Trailer: 1\r\n\r\n")
+                        if pad:
+                            if o["late"]:
+                                time.sleep(o["late"])
+                            self.wfile.write(b"P" * pad)
+                    if o["trailing"] is not None and not junk_sent:   # more than the response said it would hold
+                        if o["trailing_delay"]:
+                            time.sleep(o["trailing_delay"])
+                        self.wfile.write(o["trailing"])
+                        self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError, ssl.SSLError, OSError):
                     self.close_connection = True
                     self._record(f"{code}-aborted", sent)

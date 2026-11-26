@@ -1216,6 +1216,419 @@ def test_download_limit():
         site.stop()
 
 
+# ═══ Connection reuse ═════════════════════════════════════════════════════════
+def _wait_for(pred, timeout, step=0.1):
+    """pred() once it is true, or what it said last after `timeout` seconds."""
+    end = time.time() + timeout
+    v = pred()
+    while not v and time.time() < end:
+        time.sleep(step)
+        v = pred()
+    return v
+
+
+def _said_close(site):
+    return [r for r in site.requests(method="GET") if (r[9] or "").lower() == "close"]
+
+
+def test_connection_reuse():
+    info("Connection reuse: an idle connection is kept for the next request, and is never trusted blindly")
+
+    # The switch.
+    core = Core()
+    for bad in ("121", "-1", "abc", ""):
+        r = subprocess.run([core.binary, "--idle-timeout", bad], capture_output=True, timeout=10)
+        expect(r.returncode == 2 and b"idle-timeout" in r.stderr, f"--idle-timeout {bad!r} is rejected (exit code {r.returncode})")
+    r = subprocess.run([core.binary, "--idle-timeout"], capture_output=True, timeout=10)
+    expect(r.returncode == 2 and b"idle-timeout" in r.stderr, f"--idle-timeout without a value is rejected (exit code {r.returncode})")
+    for good in ("0", "10", "120"):
+        r = subprocess.run([core.binary, "--idle-timeout", good, "--version"], capture_output=True, timeout=10)
+        expect(r.returncode == 0, f"--idle-timeout {good} is accepted (exit code {r.returncode})")
+    help_text = subprocess.run([core.binary, "--help"], capture_output=True, text=True).stdout
+    expect("--idle-timeout" in help_text and "reuse" in help_text, "--help documents --idle-timeout")
+    shutil.rmtree(core.dir, ignore_errors=True)
+
+    # ── Within a download, and from one download to the next ──
+    mkfile("ka.bin", 16 << 20)
+    site = Site(SRV, keepalive=True)
+    other = Site(SRV, keepalive=True)
+    core = fresh_core(log_level=2)
+    c = core.connect()
+    try:
+        dl, res, dest = fetch(c, site, "/ka.bin", segments=8)
+        verify("keep-alive server, 16 MiB in 8 segments", c, dl, res, dest, "ka.bin")
+        expect(site.conn_count == 8, f"the probe's connection carries the first segment: 8 connections, not 9 ({site.conn_count})")
+        kept = core.site_sockets(site)
+        expect(kept == 8, f"...and all 8 are kept for the next request ({kept})")
+        expect(not _said_close(site), "...requests no longer say Connection: close", _said_close(site)[:2])
+
+        first = site.conn_count
+        dl, res, dest = fetch(c, site, "/ka.bin", segments=8)
+        verify("the same file again", c, dl, res, dest, "ka.bin")
+        expect(site.conn_count == first, f"...on the same 8 connections: none opened ({first} -> {site.conn_count})")
+        per = site.conn_requests()
+        expect(len(per) == 8 and min(per.values()) >= 2 and sum(per.values()) == 18,
+               "...each connection carried requests of both downloads", per)
+
+        # A connection is only ever used for the host and port it was made for.
+        dl, res, dest = fetch(c, other, "/ka.bin", segments=4)
+        verify("another server (another port)", c, dl, res, dest, "ka.bin")
+        expect(other.conn_count == 4 and site.conn_count == first,
+               f"...gets its own connections, and takes none of the first server's ({other.conn_count}, {site.conn_count})")
+        dl = nid()
+        dest = outpath()
+        c.start_ok(dl, site.url("/ka.bin", host="localhost"), dest, segments=4)
+        verify("the same server under another name", c, dl, c.wait_terminal(dl, 90), dest, "ka.bin")
+        expect(site.conn_count == first + 4, f"...is not served by connections made for the first name ({first} -> {site.conn_count})")
+        clean_conn("connection clean", c)
+        expect(not _wait_for(lambda: " — retry " in core.log_text(), 0.2), "no retry was spent on any of it")
+        rc = core.stop()                      # 16 connections are kept: each is closed, none is left for the exit to find (a leak makes a sanitizer build exit with 23)
+        expect(rc == 0, f"the core stops cleanly with its connections kept (exit code {rc})")
+    finally:
+        c.close()
+        core.stop()
+        site.stop()
+        other.stop()
+
+    # ── The server says close: nothing is kept ──
+    site = Site(SRV, keepalive=False)
+    core = fresh_core()
+    c = core.connect()
+    try:
+        for k in (1, 2):
+            dl, res, dest = fetch(c, site, "/ka.bin", segments=4)
+            verify(f"server that closes after every response, download {k}", c, dl, res, dest, "ka.bin")
+        expect(site.conn_count == 10, f"...every request has its own connection ({site.conn_count})")
+        expect(_wait_for(lambda: core.site_sockets(site) == 0, 2), f"...and the core holds none ({core.site_sockets(site)})")
+    finally:
+        c.close()
+        core.stop()
+        site.stop()
+
+    # ── Reuse switched off ──
+    site = Site(SRV, keepalive=True)
+    core = fresh_core(args=["--idle-timeout", "0"])
+    c = core.connect()
+    try:
+        for k in (1, 2):
+            dl, res, dest = fetch(c, site, "/ka.bin", segments=4)
+            verify(f"--idle-timeout 0, download {k}", c, dl, res, dest, "ka.bin")
+        gets = site.requests(method="GET")
+        expect(gets and len(_said_close(site)) == len(gets), f"...every request says Connection: close ({len(_said_close(site))} of {len(gets)})")
+        expect(site.conn_count == 10, f"...and each has its own connection ({site.conn_count})")
+        expect(_wait_for(lambda: core.site_sockets(site) == 0, 2), f"...and none is kept ({core.site_sockets(site)})")
+    finally:
+        c.close()
+        core.stop()
+        site.stop()
+
+    # ── An idle connection is closed after its time ──
+    site = Site(SRV, keepalive=True)
+    core = fresh_core(args=["--idle-timeout", "1"])
+    c = core.connect()
+    try:
+        dl, res, dest = fetch(c, site, "/ka.bin", segments=4)
+        verify("--idle-timeout 1: a download", c, dl, res, dest, "ka.bin")
+        expect(core.site_sockets(site) == 4, f"...its 4 connections are kept ({core.site_sockets(site)})")
+        t0 = time.time()
+        gone = _wait_for(lambda: core.site_sockets(site) == 0, 6)
+        expect(gone and time.time() - t0 < 4.5, f"...and closed once they have been idle for a second ({time.time() - t0:.1f} s)")
+        dl, res, dest = fetch(c, site, "/ka.bin", segments=4)
+        verify("...the next download starts afresh", c, dl, res, dest, "ka.bin")
+        expect(site.conn_count == 8, f"...with 4 new connections ({site.conn_count})")
+    finally:
+        c.close()
+        core.stop()
+        site.stop()
+
+    # ── What the server says about its own patience ──
+    for hint, label, kept_for in (("timeout=2, max=100", "Keep-Alive: timeout=2", 3.5),
+                                  ("timeout=1", "Keep-Alive: timeout=1", 0.0),
+                                  ("timeout=30, max=0", "Keep-Alive: max=0", 0.0)):
+        site = Site(SRV, keepalive=True, ka_hint=hint)
+        core = fresh_core()                                     # the default is 10 s
+        c = core.connect()
+        try:
+            dl, res, dest = fetch(c, site, "/ka.bin", segments=4)
+            verify(f"server says {label}: a download", c, dl, res, dest, "ka.bin")
+            if kept_for:
+                expect(core.site_sockets(site) == 4, f"...its connections are kept ({core.site_sockets(site)})")
+                t0 = time.time()
+                gone = _wait_for(lambda: core.site_sockets(site) == 0, 8)
+                expect(gone and time.time() - t0 < kept_for, f"...but only for as long as the server will have them: closed after {time.time() - t0:.1f} s, not 10")
+            else:
+                expect(_wait_for(lambda: core.site_sockets(site) == 0, 1.5), f"...a connection the server is about to close is not kept ({core.site_sockets(site)})")
+        finally:
+            c.close()
+            core.stop()
+            site.stop()
+
+    # ── The server closed the idle connections: the core notices before it uses them ──
+    site = Site(SRV, keepalive=True, idle_timeout=0.5)
+    core = fresh_core(log_level=2)
+    c = core.connect()
+    try:
+        dl, res, dest = fetch(c, site, "/ka.bin", segments=4)
+        verify("server with a short idle timeout: a download", c, dl, res, dest, "ka.bin")
+        time.sleep(1.6)
+        dl, res, dest = fetch(c, site, "/ka.bin", segments=4)
+        verify("...and another after the server has closed the idle connections", c, dl, res, dest, "ka.bin")
+        expect(site.conn_count == 8, f"...runs on 4 new connections: the dead ones were not used ({site.conn_count})")
+        expect(" — retry " not in core.log_text() and "had closed the idle connection" not in core.log_text(),
+               "...and nothing had to be retried: they were seen to be dead, not tried", core.log_text()[-600:])
+    finally:
+        c.close()
+        core.stop()
+        site.stop()
+
+    # ── ...and when it closes one in the moment after the look: the request is repeated at once, for free ──
+    lib = build_shim("shim_peek")
+    if lib is None:
+        warn("no C compiler: skipping the dead-connection race")
+    else:
+        site = Site(SRV, keepalive=True, idle_timeout=0.5)
+        core = fresh_core(log_level=2, preload=str(lib), env=shim_env({"FLUXSHIM_PEEK": "quiet"}))
+        c = core.connect()
+        try:
+            dl, res, dest = fetch(c, site, "/ka.bin", segments=4)
+            verify("race: a download", c, dl, res, dest, "ka.bin")
+            time.sleep(1.6)
+            t0 = time.time()
+            dl, res, dest = fetch(c, site, "/ka.bin", segments=4)
+            took = time.time() - t0
+            verify("...and another over idle connections the server has closed (the core is told they are fine)", c, dl, res, dest, "ka.bin")
+            log = core.log_text()
+            expect(log.count("had closed the idle connection") >= 2,
+                   f"...each dead connection is found out on use and replaced ({log.count('had closed the idle connection')})", log[-800:])
+            expect(" — retry " not in log, "...without spending a retry or waiting for a back-off", log[-800:])
+            expect(took < 8, f"...in no time at all ({took:.1f} s)")
+            expect(site.conn_count >= 5, f"...on new connections ({site.conn_count})")
+        finally:
+            c.close()
+            core.stop()
+            site.stop()
+
+    # ── Chunked bodies ──
+    mkfile("ka_ch.bin", 8 << 20)
+    site = Site(SRV, keepalive=True)
+    site.set("/ka_ch.bin", chunked=True)
+    core = fresh_core()
+    c = core.connect()
+    try:
+        dl, res, dest = fetch(c, site, "/ka_ch.bin", segments=4)
+        verify("chunked, keep-alive: a download", c, dl, res, dest, "ka_ch.bin")
+        kept = _wait_for(lambda: core.site_sockets(site) >= 3, 1)
+        expect(kept, f"...a connection whose chunked body ended at its last chunk is kept ({core.site_sockets(site)})")
+        before = site.conn_count
+        dl, res, dest = fetch(c, site, "/ka_ch.bin", segments=4)
+        verify("...and a second download", c, dl, res, dest, "ka_ch.bin")
+        expect(site.conn_count - before <= 1, f"...mostly on the same connections ({before} -> {site.conn_count})")
+    finally:
+        c.close()
+        core.stop()
+        site.stop()
+
+    # ── A server that sends more than it said: that connection serves nothing again ──
+    mkfile("ka_small.bin", 2 << 20)
+    site = Site(SRV, keepalive=True, chunk=4096, trailing=b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+    core = fresh_core()
+    c = core.connect()
+    try:
+        for k in (1, 2):
+            dl, res, dest = fetch(c, site, "/ka_small.bin", segments=4)
+            verify(f"bytes after the body, download {k}", c, dl, res, dest, "ka_small.bin")
+        per = site.conn_requests()
+        expect(per and max(per.values()) == 1, "...no connection with unread bytes on it was used again", per)
+    finally:
+        c.close()
+        core.stop()
+        site.stop()
+
+    # ── Redirects: a hop to the same server goes over the same connection ──
+    mkfile("ka4.bin", 4 << 20)
+    site = Site(SRV, keepalive=True)
+    site.set("/ka_redir.bin", redirect=(302, "/ka4.bin"))
+    core = fresh_core()
+    c = core.connect()
+    try:
+        dl, res, dest = fetch(c, site, "/ka_redir.bin", segments=4)
+        verify("a redirect to the same server, then 4 segments", c, dl, res, dest, "ka4.bin")
+        expect(site.conn_count == 4, f"...the redirect, the probe and the first segment share one connection: 4 in all, not 6 ({site.conn_count})")
+    finally:
+        c.close()
+        core.stop()
+        site.stop()
+
+    # ── A server that starts saying no: connections kept for it are let go ──
+    site = Site(SRV, keepalive=True)
+    core = fresh_core(log_level=2)
+    c = core.connect()
+    try:
+        dl, res, dest = fetch(c, site, "/ka.bin", segments=8)
+        verify("rate limit: a download that leaves 8 connections idle", c, dl, res, dest, "ka.bin")
+        expect(core.site_sockets(site) == 8, f"...8 are kept ({core.site_sockets(site)})")
+        site.set("/ka.bin", status=(429, 2), status_after=1, status_times=2)       # the probe is let through, two requests refused
+        dl = nid()
+        dest = outpath()
+        c.start_ok(dl, site.url("/ka.bin"), dest, segments=2)
+        refused = _wait_for(lambda: len([r for r in site.requests("/ka.bin", "GET") if r[3] == 429]) >= 2, 10)
+        expect(refused, "...a new download is refused twice")
+        left = _wait_for(lambda: core.site_sockets(site) == 0, 1.5)
+        expect(left, f"...and the server is no longer left holding the idle ones ({core.site_sockets(site)})")
+        verify("...which finishes once the server has had its rest", c, dl, c.wait_terminal(dl, 60), dest, "ka.bin")
+        expect(_wait_for(lambda: core.site_sockets(site) == 0, 2),
+               f"...and keeps nothing: a server that is rationing connections has no use for idle ones ({core.site_sockets(site)})")
+        site.set("/ka_redir.bin", redirect=(302, site.url("/ka.bin")))
+        before = site.conn_count
+        dl, res, dest = fetch(c, site, "/ka_redir.bin", segments=1)
+        verify("...a download sent on to another path of that server", c, dl, res, dest, "ka.bin")
+        used = site.conn_count - before
+        expect(used >= 3, f"...opens a connection for each step, the probe's too: none is kept for a server that is rationing ({used})")
+    finally:
+        c.close()
+        core.stop()
+        site.stop()
+
+    # ── A probe that is told to come back later leaves no connection to that server open while it waits ──
+    mkfile("ka_wait.bin", 1 << 20)
+    site = Site(SRV, keepalive=True)
+    site.set("/ka_wait.bin", script=[(429, 3)])
+    core = fresh_core()
+    c = core.connect()
+    try:
+        dl, res, dest = fetch(c, site, "/ka.bin", segments=4)
+        verify("a download that leaves 4 connections kept", c, dl, res, dest, "ka.bin")
+        expect(_wait_for(lambda: core.site_sockets(site) >= 3, 2), f"...(kept: {core.site_sockets(site)})")
+        dl, dest = nid(), outpath()
+        c.start_ok(dl, site.url("/ka_wait.bin"), dest, segments=1)
+        expect(_wait_for(lambda: len(site.requests("/ka_wait.bin")) >= 1, 5), "...the next download's probe is told to come back in 3 s")
+        expect(_wait_for(lambda: core.site_sockets(site) == 0, 1.5),
+               f"...and while it waits not one connection to that server is open, the idle ones included ({core.site_sockets(site)})")
+        verify("...and it goes on when the 3 s are over", c, dl, c.wait_terminal(dl, 60), dest, "ka_wait.bin")
+    finally:
+        c.close()
+        core.stop()
+        site.stop()
+
+    # ── A server that refuses the Range header gets one plain request, over the connection that has just answered ──
+    mkfile("ka_one.bin", 1 << 20)
+    site = Site(SRV, keepalive=True)
+    site.set("/ka_one.bin", script=[(405, None)])
+    core = fresh_core()
+    c = core.connect()
+    try:
+        dl, res, dest = fetch(c, site, "/ka_one.bin", segments=1)
+        verify("a server that answers the ranged request with 405", c, dl, res, dest, "ka_one.bin")
+        expect(site.conn_count == 1, f"...is asked again over the same connection ({site.conn_count})")
+    finally:
+        c.close()
+        core.stop()
+        site.stop()
+
+    # ── A kept connection that breaks before the server has said a word is repeated at once, for free ──
+    # ...a new one that breaks, or a kept one that breaks once the answer has begun, is the server's doing and spends a retry.
+    for label, script, free, spent in (
+            ("closed at the request, and the new connection is closed too", [None, ("drop",), ("drop",)], 1, 1),
+            ("cut off in the middle of the head of the answer", [None, ("cut", 20)], 0, 1)):
+        site = Site(SRV, keepalive=True)
+        site.set("/ka_one.bin", script=script)
+        core = fresh_core(log_level=2)
+        c = core.connect()
+        try:
+            dl, res, dest = fetch(c, site, "/ka_one.bin", segments=1)
+            verify(f"kept connection {label}", c, dl, res, dest, "ka_one.bin")
+            log = core.log_text()
+            got = (log.count("had closed the idle connection"), log.count(" — retry "))
+            expect(got == (free, spent), f"...{got[0]} free repeat(s) and {got[1]} retry(ies): {free} and {spent} expected", log[-700:])
+        finally:
+            c.close()
+            core.stop()
+            site.stop()
+
+    # ── One dead connection found is no reason to try the rest of the pool ──
+    lib = build_shim("shim_peek")
+    if lib is None:
+        warn("no C compiler: skipping the check that one dead connection is not followed by the next")
+    else:
+        site = Site(SRV, keepalive=True, idle_timeout=0.5)
+        core = fresh_core(log_level=2, preload=str(lib), env=shim_env({"FLUXSHIM_PEEK": "quiet"}))
+        c = core.connect()
+        try:
+            dl, res, dest = fetch(c, site, "/ka.bin", segments=8)
+            verify("8 connections kept, all of them closed by the server (the core is told they are fine)", c, dl, res, dest, "ka.bin")
+            time.sleep(1.6)
+            dl, res, dest = fetch(c, site, "/ka.bin", segments=2)
+            verify("...a download of 2 segments over them", c, dl, res, dest, "ka.bin")
+            found = core.log_text().count("had closed the idle connection")
+            expect(found <= 3, f"...the probe and each segment find one dead connection and go to a new one, not on to the next dead one ({found})")
+        finally:
+            c.close()
+            core.stop()
+            site.stop()
+
+    # ── An idle connection holds none of the server's allowance of connections ──
+    mkfile("ka_tiny.bin", 4096)
+    site = Site(SRV, keepalive=True)
+    core = fresh_core()
+    c = core.connect()
+    try:
+        failed = None
+        for n in range(1, 161):                         # a host may have 128 connections (HOSTGATE_OPEN): more downloads than that
+            dl, res, dest = fetch(c, site, "/ka_tiny.bin", segments=1, timeout=20)
+            if not completed(res):
+                failed = (n, res)
+                break
+        expect(failed is None, "160 downloads in a row from one server, each leaving its connection kept: all complete", failed)
+        expect(site.conn_count <= 2, f"...on one connection, handed on from each download to the next ({site.conn_count})")
+    finally:
+        c.close()
+        core.stop()
+        site.stop()
+
+    # ── A connection that has been given back leaves the download's event loop for good ──
+    mkfile("ka_two.bin", 2 << 20)
+    site = Site(SRV, keepalive=True, idle_timeout=0.3)
+    site.release.clear()
+    site.set("/ka_two.bin", script=[None, None, ("hold", 64 * 1024)])     # of the two segments, one is held back
+    core = fresh_core()
+    c = core.connect()
+    try:
+        dl, dest = nid(), outpath()
+        c.start_ok(dl, site.url("/ka_two.bin"), dest, segments=2)
+        started = _wait_for(lambda: len(site.requests("/ka_two.bin", "GET")) >= 3, 10)
+        expect(started, "a download of 2 segments: one finishes and its connection is kept, the other is held")
+        time.sleep(0.8)                                 # the server closes the kept connection after 0.3 s
+        cpu0 = core.cpu_seconds()
+        time.sleep(1.5)
+        spent = core.cpu_seconds() - cpu0
+        expect(spent < 0.4, f"...the server closing it leaves the download's loop idle ({spent:.2f} s of CPU in 1.5 s)")
+        site.release.set()
+        verify("...and the download finishes", c, dl, c.wait_terminal(dl, 60), dest, "ka_two.bin")
+    finally:
+        c.close()
+        core.stop()
+        site.stop()
+
+    # ── A server whose answer says one thing and frames another is not trusted with a second request ──
+    for label, opts, segments, kept in (
+            ("announces more in Content-Length than its Content-Range covers", dict(pad=16, late=0.2), 2, 0),
+            ("sends more than it was asked for", dict(overshoot=4096, late=0.2), 2, 1),
+            ("ends a chunked body a moment after its last data", dict(chunked=True, late=0.2), 2, 0)):
+        site = Site(SRV, keepalive=True, **opts)
+        core = fresh_core()
+        c = core.connect()
+        try:
+            dl, res, dest = fetch(c, site, "/ka_one.bin", segments=segments)
+            verify(f"server that {label}", c, dl, res, dest, "ka_one.bin")
+            time.sleep(0.5)                             # the bytes it sent late have come
+            expect(_wait_for(lambda: core.site_sockets(site) == kept, 1.5),
+                   f"...{kept} connection(s) kept, none that has more to come ({core.site_sockets(site)})")
+        finally:
+            c.close()
+            core.stop()
+            site.stop()
+
+
 # ═══ Sandbox ══════════════════════════════════════════════════════════════════
 def _thread_states(pid):
     """{tid: {"Seccomp": n, "NoNewPrivs": n}} for every thread of a running process."""
@@ -1684,6 +2097,9 @@ def test_concurrent_downloads():
     for kind, dl, *_ in job:
         c.cancel(dl)
     time.sleep(2.5)
+    # Connections the core keeps for the next request (FLUXTEST_KEEPALIVE=1) are not a leak, but they must go once
+    # they have been idle for --idle-timeout (10 s here) and the reaper has come round: wait for that, no longer.
+    _wait_for(lambda: CORE.fd_count() <= fd_before + 2, 13)
     fd_after, thr_after = CORE.fd_count(), CORE.thread_count()
     expect(fd_after <= fd_before + 2, f"no fd leak (before {fd_before}, after {fd_after})")
     expect(thr_after <= thr_before + 1, f"worker threads all joined (before {thr_before}, after {thr_after})")
@@ -1944,6 +2360,35 @@ def test_https():
     dl, res, dest = fetch(c, site, "/tls_ch.bin", segments=4)
     verify("TLS + chunked single stream", c, dl, res, dest, "tls_ch.bin")
 
+    # Reuse over TLS: the connections of the first download carry the second, and cost no handshake.
+    reuse_site = Site(SRV, tls=(cert, key), keepalive=True)
+    mkfile("tls_reuse.bin", 8 << 20)
+    for k in (1, 2):
+        dl, res, dest = fetch(c, reuse_site, "/tls_reuse.bin", segments=4)
+        verify(f"TLS + keep-alive, download {k} of 2 from one server", c, dl, res, dest, "tls_reuse.bin")
+    expect(reuse_site.conn_count == 4, f"...the second needs no new connection: 4 in all ({reuse_site.conn_count})")
+    reuse_site.stop()
+
+    # A TLS server that closes its idle connections: the dead ones are seen to be dead before they are used. The socket of
+    # a TLS connection holds records that are not data (TLS 1.3 session tickets), so the TLS layer is asked, not a raw peek.
+    idle_core = fresh_core(env={"SSL_CERT_FILE": str(bundle)}, log_level=2)
+    ic = idle_core.connect()
+    idle_site = Site(SRV, tls=(cert, key), keepalive=True, idle_timeout=0.5)
+    try:
+        dl, res, dest = fetch(ic, idle_site, "/tls_reuse.bin", segments=4)
+        verify("TLS server that closes idle connections, download 1", ic, dl, res, dest, "tls_reuse.bin")
+        time.sleep(1.6)
+        dl, res, dest = fetch(ic, idle_site, "/tls_reuse.bin", segments=4)
+        verify("...and download 2, after it has closed them", ic, dl, res, dest, "tls_reuse.bin")
+        expect(idle_site.conn_count == 8, f"...runs on 4 new connections: the dead ones were not used ({idle_site.conn_count})")
+        log = idle_core.log_text()
+        expect("had closed the idle connection" not in log and " — retry " not in log,
+               "...and nothing had to be retried: they were seen to be dead, not tried")
+    finally:
+        ic.close()
+        idle_core.stop()
+        idle_site.stop()
+
     r_site = Site(SRV, tls=(rogue[1], rogue[2]))
     dl, res, dest = fetch(c, r_site, "/tls.bin", segments=4, timeout=60)
     expect(res and res[0] == "error" and res[1]["code"] == ERR["TLS"],
@@ -2001,7 +2446,7 @@ TESTS = [
     test_identity, test_sizes_and_segments, test_empty_file, test_server_flavours, test_url_forms, test_redirects,
     test_content_range_lies, test_basic_auth, test_checksums, test_failure_paths, test_retry_policies, test_retry_budget, test_rate_limits,
     test_rate_limit_patience, test_rate_limit_queue, test_disk_errors, test_disk_space, test_download_limit,
-    test_sandbox,
+    test_connection_reuse, test_sandbox,
     test_pause_resume, test_pause_resume_storm, test_cancel_cleanup, test_interruptible_probe,
     test_bandwidth_limits, test_duplicates_and_ids, test_resume_after_shutdown, test_resume_after_sigterm,
     test_resume_after_sigkill, test_resume_validation, test_resume_credentials, test_second_instance, test_concurrent_downloads,
@@ -2026,7 +2471,15 @@ def main():
     def finish():
         time.sleep(2.0)
         expect(CORE.alive(), "core survived the whole suite")
-        fd1, th1 = CORE.fd_count(), CORE.thread_count()
+        # Connections kept for reuse are let go once they have been idle for a while (10 s, and the reaper looks once a
+        # second): give them the time before counting.
+        fd1 = CORE.fd_count()
+        for _ in range(30):
+            if fd1 <= fd0 + 3:
+                break
+            time.sleep(0.5)
+            fd1 = CORE.fd_count()
+        th1 = CORE.thread_count()
         expect(fd1 <= fd0 + 3, f"no descriptor leak over the whole suite ({fd0} -> {fd1})")
         expect(th1 <= th0 + 1, f"no thread leak over the whole suite ({th0} -> {th1})")
         rc = CORE.stop()

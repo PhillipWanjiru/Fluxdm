@@ -87,6 +87,16 @@ time to fix the problem before you disclose it.
   descriptors. A file is refused before the disk is asked for the space when it cannot fit (see
   [ARCHITECTURE.md](docs/ARCHITECTURE.md)), and the other bounds are in the table of limits in
   [IPC_PROTOCOL.md](docs/IPC_PROTOCOL.md#limits-and-back-pressure).
+- **A kept connection is used only for what it was made for.** Idle connections are matched on host name, port and
+  scheme (and, inside one download, on the peer address that answered its probe): an https connection, verified
+  against its host name when it was made, is never used for another name, and one made for `localhost` is never
+  used for `127.0.0.1`. Credentials are not part of a connection: every request carries its own `Authorization`
+  header, to the host named in its URL and to no other. A connection is looked at before it is used, and one whose
+  server has hung up or sent something nobody asked for is closed; a response that is not exactly as long as its
+  headers said, or a server that says it is closing, keeps the connection out of the pool; the ones kept for a
+  server that answers `429` or `503` are closed at once; and every one of them is closed when the core stops.
+  A response that arrives on a reused connection is checked like any other (status, byte range, size). They are
+  kept for 10 seconds by default; `--idle-timeout 0` turns reuse off.
 - **A resume is refused when the remote file changed** (validator and size mismatch), so a partial
   file is never spliced with a different version of the file.
 - **The resume file is private and holds no password.** `<download>.fluxpart` is created mode `0600`, is

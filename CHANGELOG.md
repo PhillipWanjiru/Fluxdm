@@ -40,9 +40,28 @@ contain incompatible changes; they are listed under **Changed** or **Removed** a
   items, each with a class and a size. The defects the audit fixed are listed under **Fixed**.
 - `fluxdm-core --max-downloads <n>`, 1 to 4096 (default 256): the most downloads that may be starting or running
   at once. See **Security**.
+- **Connection reuse.** A connection whose response has been read to its very end is kept for the next request to
+  the same server (host name, port and scheme), by default for 10 seconds; `fluxdm-core --idle-timeout <seconds>`,
+  0 to 120, changes that, and `0` turns reuse off. The probe's connection now carries the first segment, a
+  redirect to the same server goes over the connection that is already open, and a second download from the same
+  site, or a segment's retry, starts without a new TCP connection and TLS handshake. The server's own
+  `Keep-Alive: timeout` and `max` are honoured, a connection is looked at before it is used (servers close idle
+  connections whenever they like), and one that turns out to be dead costs a repeat of the request on a new
+  connection, not a retry. At most 8 idle connections are kept per server and 64 in all, they hold no slot of the
+  host gate, and the ones kept for a server that answers `429` or `503` are closed. A connection is kept only when
+  the body was read to the end of its framing, so a response that says both `Transfer-Encoding: chunked` and
+  `Content-Length` (RFC 9112 section 6.3), a `206` whose `Content-Length` is not the span of its `Content-Range`, and
+  one with bytes after its end are never kept. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#24-http-and-tls). The
+  behaviour suite has a test for it of 96 checks (`tests/shim_peek.c` makes the race with a server's close happen on
+  demand), its HTTPS test (seven new checks) goes over a TLS server that keeps connections and one that closes them,
+  and the whole suite can be run with every test server keeping connections alive (`FLUXTEST_KEEPALIVE=1`); the C
+  unit suites gain 208 checks, for the pool (over real sockets and from several threads), the `Keep-Alive` header and
+  what a connection learns from a response head.
 
 ### Changed
 
+- Requests no longer say `Connection: close`, except with `--idle-timeout 0`: HTTP/1.1 keeps a connection unless
+  told otherwise, and the core now does.
 - **BREAKING:** requests to the REST API need the token and get `401` without it. STOMP clients send it as
   the `Authorization` header of the `CONNECT` frame. For `curl`:
   `-H "Authorization: Bearer $(cat ~/.fluxdm/api-token)"`. Any other client of the API, such as the browser

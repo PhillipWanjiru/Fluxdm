@@ -217,6 +217,7 @@ core/fluxdm-core --limit 0 --log 1 --patience 300
 | `--log <0\|1\|2>` | Quiet, info, debug |
 | `--patience <s>` | How long a download keeps waiting for a server that answers `429`/`503` while it serves none of our connections (default 300) |
 | `--max-downloads <n>` | Most downloads that may be starting or running at once, 1 to 4096 (default 256). A start or resume past it is refused with a message that names the limit; paused, finished and failed downloads do not count |
+| `--idle-timeout <s>` | How long a connection is kept for the next request to the same server, 0 to 120 (default 10). `0` turns reuse off: every request then opens its own connection and says `Connection: close`. A server's own `Keep-Alive: timeout`, when shorter, wins |
 
 ### Daemon configuration
 
