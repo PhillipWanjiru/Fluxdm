@@ -30,6 +30,11 @@ follows dependencies and what hurts most, and it changes when something is learn
       retry and remove, real speeds, a Scheduler, the global speed limit and the daemon's health; the
       Electron shell serves the page as `app://-/` under a Content-Security-Policy
       ([ARCHITECTURE.md](ARCHITECTURE.md#4-the-desktop-ui))
+- [x] Core: connections are kept for the next request (`--idle-timeout`), absolute redirect targets are cleaned and
+      a `Content-Range` that cannot be true is refused, the binary is built hardened and checked in CI, the core
+      sets `no_new_privs` and refuses the system calls it never makes, a limit on running downloads
+      (`--max-downloads`), and a file that cannot fit is refused before the disk is asked
+      ([SECURITY.md](../SECURITY.md))
 
 **Prototypes, not wired in yet:** the Manifest V3 extension and the C++ engine layer.
 
@@ -179,7 +184,7 @@ Each step is a branch stacked on the one before it, with its own pull request, s
 tested and merged on its own.
 
 1. The core's protocol handling: redirect targets, `Content-Range`, the hardened build checked on the binary, and
-   connection reuse.
+   connection reuse. *Done, on `feat/core-protocol`.*
 2. The shell and the UI: no developer tools, an error boundary, stale rows, the Appearance tab, categories,
    accessibility, a folder picker, schedules that survive a daylight-saving change.
 3. The daemon: production defaults, Flyway, heartbeats, limits, a check that the IPC constants match the core's.

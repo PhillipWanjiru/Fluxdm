@@ -169,20 +169,22 @@ from the compiler's defaults (P1-04).
    allows, is still followed to the end. The behaviour suite gained 6 checks (the test takes 70 s, nearly all of it
    back-off); 3 fail on the old core.
 
-**Found and left.** None of these is a defect today.
+**Found and left.** None of these was a defect when the audit was written; the first three are fixed since, on
+`feat/core-protocol`.
 
-- The connection pool (`flux_pool_*` in `connection.c`) is compiled and nothing calls it (P1-01).
-- An absolute redirect target is used as given; relative ones are resolved and have their dot segments removed.
-  Servers normalise either way (P1-02).
-- A `Content-Range` whose last byte is at or past the total is accepted. The core bounds what it writes by its own
-  ranges, so this changes nothing it stores (P1-03).
+- The connection pool (`flux_pool_*` in `connection.c`) was compiled and nothing called it (P1-01). Connections are
+  now kept and reused ([ARCHITECTURE.md](ARCHITECTURE.md#24-http-and-tls)).
+- An absolute redirect target was used as given; relative ones are resolved and have their dot segments removed.
+  Servers normalise either way (P1-02). Absolute targets are now cleaned the same way.
+- A `Content-Range` whose last byte was at or past the total was accepted. The core bounds what it writes by its
+  own ranges, so this changed nothing it stored (P1-03). It is now refused.
 - A server that cannot resume, and whose stream breaks, makes the core fetch the file again from byte 0, up to 9
   times in about a minute before it gives up. That cannot be avoided without ranges; what the user sees is the
   progress bar falling back to zero.
 
 **Left to do in this phase.** Feature work, in the [ROADMAP](ROADMAP.md#next): a "waiting for server" state (1),
-per-segment progress (2), request headers in `START` (3), validation on every segment (6). Later: connection reuse
-and TLS session resumption, proxy support, persistent host knowledge.
+per-segment progress (2), request headers in `START` (3), validation on every segment (6). Later: TLS session
+resumption, proxy support, persistent host knowledge.
 
 ## Phase 2: the C++ engine layer
 
@@ -232,9 +234,9 @@ same ("a separate, large piece of work").
 
 - "Rarest first" is lowest index first: `piece_availability_` is set to zero at load and nothing updates it. Noted in
   the header (P2-02).
-- Peer IDs are seeded from `time(nullptr)` into a 32-bit Mersenne Twister, and UDP transaction IDs and DHT node IDs
-  from a 32-bit `random_device` seed. None of these needs to be secret, but all can be predicted; `getrandom` would
-  do (P2-03).
+- Peer IDs were seeded from `time(nullptr)` into a 32-bit Mersenne Twister, and UDP transaction IDs and DHT node IDs
+  from a 32-bit `random_device` seed. None of these needs to be secret, but all could be predicted; `getrandom`
+  would do (P2-03). All three now come from it, and the peer ID is made once and kept (fixed on `feat/core-protocol`).
 
 **Left to do in this phase.** The engine is frozen and not shipped (see [Decisions](#decisions)). If the benchmark
 ever asks for it: link it into the core through a narrow C interface, check a bitfield's length where it is received (the wire
@@ -448,7 +450,7 @@ the address.
 **Defaults that suit development and not a release.** `DEBUG` logging, `ddl-auto=update`, a core path under one
 person's desktop, and an Electron menu with Developer Tools.
 
-**Stubs, placeholders and dead code, in one list.** `flux_pool_*`; `model/Category`, the `categories` SQL and
+**Stubs, placeholders and dead code, in one list.** `model/Category`, the `categories` SQL and
 `CategoryList.jsx`; the SQL under `db/` and `schema.sql` in the daemon's resources; `electron/tray.js`; three API
 wrappers; `AppearanceSettings`; three one-line files in the extension; the engine layer as a whole until it is
 used.
@@ -500,7 +502,7 @@ ships), the engine's fate is decided, and the install works on a clean machine. 
 | H3 | Supply chain: `npm audit --omit=dev --audit-level=high` as a gate, with Electron counted as well, since it ships although it is a development dependency; OWASP dependency-check for the Maven side; Dependabot or Renovate; actions pinned by commit; lockfiles verified; install scripts restricted to an allow-list when the npm in use can (of the 1,423 packages in the lockfile only Electron's is needed); an SBOM per release. | No known high or critical advisory in anything that ships; updates arrive as pull requests |
 | H4 | Electron: a supported major; fuses set (`RunAsNode` off, `OnlyLoadAppFromAsar` on, ASAR integrity on); `sandbox`, `contextIsolation` and the CSP asserted by the shell's tests; a menu without Developer Tools in a packaged build. | The shell's mutation test passes against the new Electron |
 | H5 | Daemon: `INFO` by default with a log filter that redacts URLs; Flyway migrations and `ddl-auto=validate`; a decided policy for credentials in URLs; request, frame and connection limits; STOMP heartbeats and a message size limit; security headers on API responses; a clean stop of the core on shutdown. | `ApiSecurityTest` and `smoke_api.sh` cover each |
-| H6 | Core: the hardening flags stated in the Makefile (`-fPIE -pie`, `-Wl,-z,relro,-z,now`, `-D_FORTIFY_SOURCE=3` where the compiler has it) and checked on the built binary in CI; `PR_SET_NO_NEW_PRIVS`; an optional seccomp allow-list; limits on downloads, segments and open files; free-space checks before `fallocate`. | `checksec`-style check green in CI |
+| H6 | Core: the hardening flags stated in the Makefile (`-fPIE -pie`, `-Wl,-z,relro,-z,now`, `-D_FORTIFY_SOURCE=3` where the compiler has it) and checked on the built binary in CI; `PR_SET_NO_NEW_PRIVS`; an optional seccomp allow-list; limits on downloads, segments and open files; free-space checks before `fallocate`. **Done** on `feat/core-protocol`, with one change: the filter is a deny-list of the calls a downloader never makes, not an allow-list, because an allow-list breaks on the first libc or kernel that makes a call nobody listed ([SECURITY.md](../SECURITY.md)). | `checksec`-style check green in CI |
 | H7 | Failure injection: kill each part at random moments and check recovery and file integrity; disk full (`ENOSPC`), short writes and `EIO` through a preload shim; clock jumps; a missing or read-only download directory. | A nightly chaos job passes |
 | H8 | The threat model in [SECURITY.md](../SECURITY.md) rewritten around the real boundaries: page, extension, native host, daemon, core, network, disk. | Each boundary lists its assets, its attackers and the test that covers them |
 
@@ -543,7 +545,7 @@ progress events a second; the size of the UI bundle; idle wake-ups and CPU, sinc
 
 Candidates, in the order the data is likely to rank them, each kept only if it earns its place:
 
-- Core: connection reuse and TLS session resumption; dynamic rebalancing of segments; buffer sizes from the
+- Core: TLS session resumption; dynamic rebalancing of segments; buffer sizes from the
   bandwidth-delay product; the write path (coalescing, `fdatasync` policy); no timer work while idle.
 - Daemon: start-up time (lazy initialisation, class-data sharing, trimmed auto-configuration), a heap cap, SQLite in
   WAL mode, progress persisted in batches, STOMP events coalesced.
@@ -580,8 +582,8 @@ where two choices are both safe, take the one that can be undone.
 
 Three more were settled in the same answer: the connection pool is used, so requests stop sending
 `Connection: close` and a download reuses its connections (P1-01); absolute redirect targets are cleaned like
-relative ones (P1-02); and a `Content-Range` that cannot be true is not believed (P1-03). The rest of the register
-is to be fixed, in the order [the roadmap](ROADMAP.md#before-10-the-audit) gives.
+relative ones (P1-02); and a `Content-Range` that cannot be true is not believed (P1-03). All three are done, on
+`feat/core-protocol`. The rest of the register is to be fixed, in the order [the roadmap](ROADMAP.md#before-10-the-audit) gives.
 
 ## Register of open items
 
@@ -592,13 +594,13 @@ two, L a week or more.
 
 | ID | Class | Size | State | Item |
 |---|---|---|---|---|
-| P1-01 | 1.0 | S | decided: use the pool | Connection pool compiled and never called: use it (connection reuse) or delete it |
-| P1-02 | Polish | S | decided: clean them | Absolute redirect targets are used as given |
-| P1-03 | Polish | S | decided: reject them | `Content-Range` with a last byte at or past the total is accepted |
-| P1-04 | 1.0 | S | open | State PIE, RELRO and `BIND_NOW` in the Makefile and check the binary in CI; today they come from the compiler's defaults |
+| P1-01 | 1.0 | S | fixed (`feat/core-protocol`) | Connection pool compiled and never called: use it (connection reuse) or delete it |
+| P1-02 | Polish | S | fixed (`feat/core-protocol`) | Absolute redirect targets are used as given |
+| P1-03 | Polish | S | fixed (`feat/core-protocol`) | `Content-Range` with a last byte at or past the total is accepted |
+| P1-04 | 1.0 | S | fixed (`feat/core-protocol`) | State PIE, RELRO and `BIND_NOW` in the Makefile and check the binary in CI; today they come from the compiler's defaults |
 | P2-01 | 1.0 | L | decided: frozen, not shipped | The engine is not linked into anything: decide, then wire it in or remove it |
 | P2-02 | 1.0 | M | deferred with BitTorrent | `piece_availability_` is never updated, so "rarest first" is lowest index first |
-| P2-03 | Polish | S | open | Peer, transaction and node IDs come from a 32-bit seed (and the peer ID from the clock); use `getrandom` |
+| P2-03 | Polish | S | fixed (`feat/core-protocol`) | Peer, transaction and node IDs come from a 32-bit seed (and the peer ID from the clock); use `getrandom` |
 | P2-04 | 1.0 | L | deferred with BitTorrent | DHT announce and lookup are not implemented |
 | P2-05 | 1.0 | L | deferred with BitTorrent | No peer wire protocol: BitTorrent is a separate project |
 | P2-06 | Polish | S | done: dropped | FTP and QUIC were planned and not written: drop from the plan |
