@@ -16,6 +16,9 @@
  * Built twice by tests/Makefile: with the sanitizers like every suite here, where ptrace must be left alone (the
  * leak checker needs it), and plain, which is the configuration the core ships in.
  *
+ * Two scenarios end with the kernel killing the child on purpose. A desktop takes that for a crash and records it,
+ * unless the child has given up its crash report first; see no_crash_report() below.
+ *
  * Build / run:  cd tests && make unit-sandbox && ./test_unit_sandbox && ./test_unit_sandbox_plain
  */
 
@@ -126,6 +129,26 @@ static int install(int *count) {
         say('-', "the kernel refused the filter: %s", strerror(e));
     }
     return -1;
+}
+
+/* ── Crash reports ────────────────────────────────────────────────────────── */
+
+/* Two scenarios end with the kernel killing their child with SIGSYS, which is what they test. SIGSYS is one of the
+ * signals whose default action is to dump core, and a desktop takes a core dump for a crash: systemd-coredump (or
+ * apport) records it, `coredumpctl` lists it, and the desktop may offer to report it.
+ *
+ * Lowering the core size limit does not prevent that. When core_pattern names a program (a line that starts with
+ * "|", which is what both of those are), the kernel starts the program whatever the limit is, and only tells it the
+ * limit. A process that is not dumpable is different: the kernel does not begin a dump for it at all, so no program
+ * is started and nothing is recorded. The limit is lowered as well, for machines whose core_pattern is a file name.
+ *
+ * Only the children do this, never the parent. A crash of the test program itself (a bug in a test, a sanitizer
+ * report) should still leave what a developer needs, and a child that dies when it should not is reported by the
+ * parent as a failed check anyway. The core is not touched either: a crash of the real thing wants its dump. */
+static void no_crash_report(void) {
+    struct rlimit none = { 0, 0 };
+    (void)prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+    (void)setrlimit(RLIMIT_CORE, &none);
 }
 
 /* ── The calls that must be refused, stated here independently of sandbox.c ── */
@@ -296,6 +319,23 @@ static void sc_no_new_privs(void) {
     if (p == 0) _exit(prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 1 ? 0 : 1);
     CHECK(p > 0 && child_exit(p) == 0, "a process it starts has it too");
     CHECK(flux_sandbox_no_new_privs() == 0, "setting it twice is harmless");
+}
+
+/* What run() does to every child, and what a child that dies on purpose leaves behind. */
+static void sc_no_report(void) {
+    CHECK(prctl(PR_GET_DUMPABLE) == 0, "the child is not dumpable: the kernel starts no core dump, and no handler, for it");
+    struct rlimit rl;
+    CHECK(getrlimit(RLIMIT_CORE, &rl) == 0 && rl.rlim_cur == 0 && rl.rlim_max == 0, "its core size limit is 0");
+    pid_t p = fork();
+    if (p == 0) _exit(prctl(PR_GET_DUMPABLE) == 0 ? 0 : 1);
+    CHECK(p > 0 && child_exit(p) == 0, "a process it forks is not dumpable either");
+
+    /* The effect, on a machine that would have written a dump: a process killed by SIGSYS leaves none behind. */
+    p = fork();
+    if (p == 0) { signal(SIGSYS, SIG_DFL); raise(SIGSYS); _exit(0); }
+    int st = 0;
+    CHECK(p > 0 && waitpid(p, &st, 0) == p && WIFSIGNALED(st) && WTERMSIG(st) == SIGSYS && !WCOREDUMP(st),
+          "a process of it that is killed by SIGSYS leaves no core dump");
 }
 
 static void sc_state(void) {
@@ -636,6 +676,7 @@ static void run(const char *title, void (*fn)(void), int expect_sig) {
     if (pid == 0) {
         close(pfd[0]);
         g_report = pfd[1];
+        no_crash_report();                  /* before anything that could end the process */
         fn();
         _exit(0);
     }
@@ -660,6 +701,9 @@ static void run(const char *title, void (*fn)(void), int expect_sig) {
     if (expect_sig) {
         snprintf(msg, sizeof msg, "the process is killed by signal %d (SIGSYS) for the call it must not make", expect_sig);
         print_line(WIFSIGNALED(st) && WTERMSIG(st) == expect_sig ? '+' : '-', msg);
+        if (WIFSIGNALED(st)) {
+            print_line(WCOREDUMP(st) ? '-' : '+', "and it leaves no core dump, so no crash report on a desktop");
+        }
     } else if (WIFSIGNALED(st)) {
         snprintf(msg, sizeof msg, "the child was killed by signal %d: a call it needs was stopped", WTERMSIG(st));
         print_line('-', msg);
@@ -682,12 +726,17 @@ int main(void) {
     run("socket families", sc_socket, 0);
     run("ioctl that types into a terminal", sc_ioctl, 0);
     run("what the core does all day still works", sc_allowed, 0);
+    run("the children of this test leave no crash report behind", sc_no_report, 0);
 #if defined(__x86_64__)
     {
         /* The 32-bit entry only exists on kernels that were built, and booted, with it. */
         fflush(NULL);
         pid_t pr = fork();
-        if (pr == 0) { signal(SIGSEGV, SIG_DFL); probe_int80(); }
+        if (pr == 0) {                      /* where there is no such entry the probe ends with SIGSEGV */
+            no_crash_report();
+            signal(SIGSEGV, SIG_DFL);
+            probe_int80();
+        }
         int st = 0;
         if (pr > 0) waitpid(pr, &st, 0);
         if (WIFEXITED(st) && WEXITSTATUS(st) == 0) {

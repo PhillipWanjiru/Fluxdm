@@ -172,6 +172,17 @@ contain incompatible changes; they are listed under **Changed** or **Removed** a
   the destination, so a `START` that was then refused (because another download uses the same file) made a paused
   download vanish from the core's list, though its files stayed. Every check now comes first. The behaviour
   suite has a check for it that fails on the old order.
+- **The sandbox tests no longer raise crash reports on a desktop.** Two scenarios of `tests/test_unit_sandbox.c` end
+  with the kernel killing their child on purpose (a call through the 32-bit entry point, a call in the x32 range), and
+  the signal, SIGSYS, dumps core. A desktop with systemd-coredump or apport takes that for a crash and records it: one
+  run of the suite made 2 reports and `tests/mutation_sandbox.py` made 30, each listed by `coredumpctl`. A core size
+  limit of 0 does not prevent it (when `core_pattern` names a program, the kernel starts it whatever the limit is), so
+  every child of the suite now tells the kernel that it is not dumpable, which stops the dump before it begins, and
+  sets the limit to 0 for machines that write core files. The suite's parent and the core itself are unchanged: a crash
+  of either still leaves its dump. The suite gained 6 checks (165 in all): a child is not dumpable and has no core
+  limit, what it forks is not dumpable either, and the processes that are killed leave no core dump. Against the old
+  test code 2 of them fail on any machine, 5 where a handler such as systemd-coredump is set up and all 6 where core
+  files are written. With such a handler in place, the old tests raised 2 and 30 reports and the new ones none.
 
 ### Security
 
@@ -221,7 +232,7 @@ contain incompatible changes; they are listed under **Changed** or **Removed** a
   `ptrace`, no namespaces or mounts, no kernel modules, `bpf` or `io_uring`, no terminal injection, and sockets
   only of the families it uses; a call through another architecture's table ends the process. Anything else is
   allowed, so a new libc or kernel cannot break the core, and a refused call fails with `EPERM` instead of
-  killing it. `--no-seccomp` or `FLUXDM_NO_SECCOMP=1` turns the filter off. A new unit suite (159 checks, built
+  killing it. `--no-seccomp` or `FLUXDM_NO_SECCOMP=1` turns the filter off. A new unit suite (165 checks, built
   with and without the sanitizers) states each refused call apart from the source, and `tests/mutation_sandbox.py`
   breaks the filter 16 ways to show that it notices; the behaviour suite checks every thread of the running core
   and makes three of the refused calls from inside a download worker.
