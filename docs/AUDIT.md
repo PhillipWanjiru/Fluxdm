@@ -17,7 +17,7 @@ numbers are those of the commit that added it.
 - [Across the phases](#across-the-phases)
 - [What this audit could not check](#what-this-audit-could-not-check)
 - [After the phases: harden, refactor, optimise](#after-the-phases-harden-refactor-optimise)
-- [Decisions needed](#decisions-needed)
+- [Decisions](#decisions)
 - [Register of open items](#register-of-open-items)
 
 ## How to read this
@@ -169,20 +169,22 @@ from the compiler's defaults (P1-04).
    allows, is still followed to the end. The behaviour suite gained 6 checks (the test takes 70 s, nearly all of it
    back-off); 3 fail on the old core.
 
-**Found and left.** None of these is a defect today.
+**Found and left.** None of these was a defect when the audit was written; the first three are fixed since, on
+`feat/core-protocol`.
 
-- The connection pool (`flux_pool_*` in `connection.c`) is compiled and nothing calls it (P1-01).
-- An absolute redirect target is used as given; relative ones are resolved and have their dot segments removed.
-  Servers normalise either way (P1-02).
-- A `Content-Range` whose last byte is at or past the total is accepted. The core bounds what it writes by its own
-  ranges, so this changes nothing it stores (P1-03).
+- The connection pool (`flux_pool_*` in `connection.c`) was compiled and nothing called it (P1-01). Connections are
+  now kept and reused ([ARCHITECTURE.md](ARCHITECTURE.md#24-http-and-tls)).
+- An absolute redirect target was used as given; relative ones are resolved and have their dot segments removed.
+  Servers normalise either way (P1-02). Absolute targets are now cleaned the same way.
+- A `Content-Range` whose last byte was at or past the total was accepted. The core bounds what it writes by its
+  own ranges, so this changed nothing it stored (P1-03). It is now refused.
 - A server that cannot resume, and whose stream breaks, makes the core fetch the file again from byte 0, up to 9
   times in about a minute before it gives up. That cannot be avoided without ranges; what the user sees is the
   progress bar falling back to zero.
 
 **Left to do in this phase.** Feature work, in the [ROADMAP](ROADMAP.md#next): a "waiting for server" state (1),
-per-segment progress (2), request headers in `START` (3), validation on every segment (6). Later: connection reuse
-and TLS session resumption, proxy support, persistent host knowledge.
+per-segment progress (2), request headers in `START` (3), validation on every segment (6). Later: TLS session
+resumption, proxy support, persistent host knowledge.
 
 ## Phase 2: the C++ engine layer
 
@@ -232,14 +234,14 @@ same ("a separate, large piece of work").
 
 - "Rarest first" is lowest index first: `piece_availability_` is set to zero at load and nothing updates it. Noted in
   the header (P2-02).
-- Peer IDs are seeded from `time(nullptr)` into a 32-bit Mersenne Twister, and UDP transaction IDs and DHT node IDs
-  from a 32-bit `random_device` seed. None of these needs to be secret, but all can be predicted; `getrandom` would
-  do (P2-03).
+- Peer IDs were seeded from `time(nullptr)` into a 32-bit Mersenne Twister, and UDP transaction IDs and DHT node IDs
+  from a 32-bit `random_device` seed. None of these needs to be secret, but all could be predicted; `getrandom`
+  would do (P2-03). All three now come from it, and the peer ID is made once and kept (fixed on `feat/core-protocol`).
 
-**Left to do in this phase.** Decide what the engine is for (see [Decisions needed](#decisions-needed)). If it is
-kept: link it into the core through a narrow C interface, check a bitfield's length where it is received (the wire
+**Left to do in this phase.** The engine is frozen and not shipped (see [Decisions](#decisions)). If the benchmark
+ever asks for it: link it into the core through a narrow C interface, check a bitfield's length where it is received (the wire
 format fixes it, and a client should drop a peer that sends another), count piece availability, and test the
-trackers against a local one. FTP and QUIC: drop from the plan or schedule after 1.0.
+trackers against a local one. FTP and QUIC are dropped from the plan.
 
 ## Phase 3: the Java daemon
 
@@ -304,7 +306,7 @@ The milestone is met, with two notes: the API now needs the token (`curl -H "Aut
   runs the real core, which covers behaviour (P3-09).
 - The STOMP broker sends no heartbeats (ROADMAP).
 
-**Left to do in this phase.** A schema strategy (see [Decisions needed](#decisions-needed)), the defaults above,
+**Left to do in this phase.** A schema strategy (Flyway, see [Decisions](#decisions)), the defaults above,
 and starting on boot (phase 7). The daemon was built with `javac` against stand-ins; see [What this audit could not
 check](#what-this-audit-could-not-check).
 
@@ -448,7 +450,7 @@ the address.
 **Defaults that suit development and not a release.** `DEBUG` logging, `ddl-auto=update`, a core path under one
 person's desktop, and an Electron menu with Developer Tools.
 
-**Stubs, placeholders and dead code, in one list.** `flux_pool_*`; `model/Category`, the `categories` SQL and
+**Stubs, placeholders and dead code, in one list.** `model/Category`, the `categories` SQL and
 `CategoryList.jsx`; the SQL under `db/` and `schema.sql` in the daemon's resources; `electron/tray.js`; three API
 wrappers; `AppearanceSettings`; three one-line files in the extension; the engine layer as a whole until it is
 used.
@@ -500,7 +502,7 @@ ships), the engine's fate is decided, and the install works on a clean machine. 
 | H3 | Supply chain: `npm audit --omit=dev --audit-level=high` as a gate, with Electron counted as well, since it ships although it is a development dependency; OWASP dependency-check for the Maven side; Dependabot or Renovate; actions pinned by commit; lockfiles verified; install scripts restricted to an allow-list when the npm in use can (of the 1,423 packages in the lockfile only Electron's is needed); an SBOM per release. | No known high or critical advisory in anything that ships; updates arrive as pull requests |
 | H4 | Electron: a supported major; fuses set (`RunAsNode` off, `OnlyLoadAppFromAsar` on, ASAR integrity on); `sandbox`, `contextIsolation` and the CSP asserted by the shell's tests; a menu without Developer Tools in a packaged build. | The shell's mutation test passes against the new Electron |
 | H5 | Daemon: `INFO` by default with a log filter that redacts URLs; Flyway migrations and `ddl-auto=validate`; a decided policy for credentials in URLs; request, frame and connection limits; STOMP heartbeats and a message size limit; security headers on API responses; a clean stop of the core on shutdown. | `ApiSecurityTest` and `smoke_api.sh` cover each |
-| H6 | Core: the hardening flags stated in the Makefile (`-fPIE -pie`, `-Wl,-z,relro,-z,now`, `-D_FORTIFY_SOURCE=3` where the compiler has it) and checked on the built binary in CI; `PR_SET_NO_NEW_PRIVS`; an optional seccomp allow-list; limits on downloads, segments and open files; free-space checks before `fallocate`. | `checksec`-style check green in CI |
+| H6 | Core: the hardening flags stated in the Makefile (`-fPIE -pie`, `-Wl,-z,relro,-z,now`, `-D_FORTIFY_SOURCE=3` where the compiler has it) and checked on the built binary in CI; `PR_SET_NO_NEW_PRIVS`; an optional seccomp allow-list; limits on downloads, segments and open files; free-space checks before `fallocate`. **Done** on `feat/core-protocol`, with one change: the filter is a deny-list of the calls a downloader never makes, not an allow-list, because an allow-list breaks on the first libc or kernel that makes a call nobody listed ([SECURITY.md](../SECURITY.md)). | `checksec`-style check green in CI |
 | H7 | Failure injection: kill each part at random moments and check recovery and file integrity; disk full (`ENOSPC`), short writes and `EIO` through a preload shim; clock jumps; a missing or read-only download directory. | A nightly chaos job passes |
 | H8 | The threat model in [SECURITY.md](../SECURITY.md) rewritten around the real boundaries: page, extension, native host, daemon, core, network, disk. | Each boundary lists its assets, its attackers and the test that covers them |
 
@@ -530,7 +532,7 @@ them are the ones the fuzzers reach, which is the safety net for splitting them.
 | R3 | A complexity budget: no function above a cyclomatic complexity of 15 or 100 lines, except tables of cases, listed. Start with the parsers and `downloader.c`; split the latter into probe, plan and run. | `lizard` in CI with the budget; the fuzzers and suites unchanged and green |
 | R4 | UI: one modal with a focus trap; styles out of the JSX; the Vite move; `tsc --checkJs` or TypeScript for the model; an error boundary; an accessibility pass with automated checks. | Lint, tests and an `axe` run in CI |
 | R5 | Daemon: separate API objects from entities if they are not; one error-handling path. | No entity is serialised directly |
-| R6 | Engine: link it behind a narrow `extern "C"` interface, or remove it. | Decided in the [decisions](#decisions-needed) |
+| R6 | Engine: frozen, not built into anything that ships; link it behind a narrow `extern "C"` interface only if the benchmark asks for it. | Decided in the [decisions](#decisions) |
 
 ### Optimise
 
@@ -543,7 +545,7 @@ progress events a second; the size of the UI bundle; idle wake-ups and CPU, sinc
 
 Candidates, in the order the data is likely to rank them, each kept only if it earns its place:
 
-- Core: connection reuse and TLS session resumption; dynamic rebalancing of segments; buffer sizes from the
+- Core: TLS session resumption; dynamic rebalancing of segments; buffer sizes from the
   bandwidth-delay product; the write path (coalescing, `fdatasync` policy); no timer work while idle.
 - Daemon: start-up time (lazy initialisation, class-data sharing, trimmed auto-configuration), a heap cap, SQLite in
   WAL mode, progress persisted in batches, STOMP events coalesced.
@@ -562,78 +564,81 @@ is supported; nothing in the tree is dead or a stub; every command in the README
 numbers are published with their intervals; and [SECURITY.md](../SECURITY.md) says what is defended, against whom,
 and by which test.
 
-## Decisions needed
+## Decisions
 
-Each has a recommendation; none is made without you.
+The audit put seven decisions to the maintainer, each with a recommendation. They are made. The rule behind the
+answers: where a choice trades effort for a product that works on other people's machines, take the product, and
+where two choices are both safe, take the one that can be undone.
 
-1. **The engine layer.** Wire in, freeze, or remove. Recommendation: do not ship it as it is. Integrate
-   `SegmentManager` and `AdaptiveTuner` into the core's rebalancing only if the benchmark shows a gap they close;
-   take BitTorrent out of the 1.0 scope.
-2. **FTP and QUIC.** Planned in phase 2, never written. Recommendation: drop both from the plan for 1.0. Neither is
-   in the limitations table as coming.
-3. **Schema management.** Flyway with `ddl-auto=validate` (recommended: upgrades need real migrations), or Hibernate
-   only and delete `db/`.
-4. **Categories.** Implement them across the daemon, the SQL and the UI, or delete the entity, the seeds and
-   `CategoryList.jsx`. Recommendation: delete until there is a use for them.
-5. **Credentials in URLs.** The daemon needs the password to resume after a restart, because the core no longer
-   stores it. Either keep the URL as given in the database, which sits in a private directory, or store it redacted
-   and ask again after a restart. Both are defensible; the first is what happens today.
-6. **Browsers.** Chromium only for 1.0, or Firefox as well (a second manifest and a test in each).
-7. **Developer Tools.** Available in a packaged build or not.
+| # | Question | Decided | What follows |
+|---|---|---|---|
+| 1 | The engine layer | The recommendation: it is not shipped as it is | The C++ engine stays in the tree as a frozen prototype: it is not built into the core, the daemon or any package, and the README says so. `SegmentManager` and `AdaptiveTuner` are integrated into the core's rebalancing only if the [benchmark](ROADMAP.md#next) shows a gap they close. BitTorrent is out of 1.0, and P2-02, P2-04, P2-05 and P2-07 wait with it. |
+| 2 | FTP and QUIC | The recommendation: both are dropped from the plan | Removed from the plan (P2-06). The limitations table already says HTTP/1.1 and HTTPS only. |
+| 3 | Schema management | The recommendation: Flyway, with `ddl-auto=validate` | P3-01 and P3-02 are one piece of work: migrations that build the schema the entities describe, replayed in CI, and a daemon that refuses to start on a schema it does not recognise. |
+| 4 | Categories | Implement them | The maintainer asked for them to be explained before any were deleted. A category is a name, a default folder and a list of file extensions, the way other download managers file what they fetch. Today it is a stub component that renders an empty `div`, an entity nothing uses, a table, a migration and seed rows. Implemented, a download with no category behaves exactly as it does now, and deleting the pieces later is one commit, so the choice costs nothing to undo. P3-03 and the first half of P5-05 become that feature. |
+| 5 | Credentials in URLs | Kept as given in the daemon's database | The database lives in a directory only its user can enter and is created readable by its user alone (to do, with the daemon's defaults). A password is never returned by the API, sent in an event, written to a log or shown in an error message, and each of those exits gets a test (to do, P3-06). |
+| 6 | Browsers | Chromium-family browsers and Firefox | A manifest and a test for each; the hand-off is the same code (P6-04). |
+| 7 | Developer Tools | None in the packaged app | No menu entry or shortcut opens them, and the shell refuses `openDevTools`. The UI is debugged in an ordinary browser against the development server (P5-08). |
+
+Three more were settled in the same answer: the connection pool is used, so requests stop sending
+`Connection: close` and a download reuses its connections (P1-01); absolute redirect targets are cleaned like
+relative ones (P1-02); and a `Content-Range` that cannot be true is not believed (P1-03). All three are done, on
+`feat/core-protocol`. The rest of the register is to be fixed, in the order [the roadmap](ROADMAP.md#before-10-the-audit) gives.
 
 ## Register of open items
 
-Class: **Blocker** means no release should ship with it open; **1.0** means needed before 1.0 and not before an
+State is `open` until a branch fixes the item, then `fixed` with the branch that did; the other values record a
+decision ([Decisions](#decisions)). Class: **Blocker** means no release should ship with it open; **1.0** means needed before 1.0 and not before an
 earlier release; **Polish** means worth doing and harmless to postpone. Size is an estimate: S is hours, M a day or
 two, L a week or more.
 
-| ID | Class | Size | Item |
-|---|---|---|---|
-| P1-01 | 1.0 | S | Connection pool compiled and never called: use it (connection reuse) or delete it |
-| P1-02 | Polish | S | Absolute redirect targets are used as given |
-| P1-03 | Polish | S | `Content-Range` with a last byte at or past the total is accepted |
-| P1-04 | 1.0 | S | State PIE, RELRO and `BIND_NOW` in the Makefile and check the binary in CI; today they come from the compiler's defaults |
-| P2-01 | 1.0 | L | The engine is not linked into anything: decide, then wire it in or remove it |
-| P2-02 | 1.0 | M | `piece_availability_` is never updated, so "rarest first" is lowest index first |
-| P2-03 | Polish | S | Peer, transaction and node IDs come from a 32-bit seed (and the peer ID from the clock); use `getrandom` |
-| P2-04 | 1.0 | L | DHT announce and lookup are not implemented |
-| P2-05 | 1.0 | L | No peer wire protocol: BitTorrent is a separate project |
-| P2-06 | Polish | S | FTP and QUIC were planned and not written: drop from the plan |
-| P2-07 | 1.0 | M | Tracker requests (HTTP, UDP) have no test |
-| P3-01 | 1.0 | M | The SQL under `db/` does not build the schema and contradicts the entities |
-| P3-02 | 1.0 | M | `ddl-auto=update` decides the schema at start-up; there is no upgrade path |
-| P3-03 | Polish | S | `Category` is an unused entity |
-| P3-04 | 1.0 | S | Default log level is `DEBUG` |
-| P3-05 | Blocker | S | Default core path is `~/Desktop/fluxdm/core/fluxdm-core` |
-| P3-06 | 1.0 | M | A URL's password is stored as given in the database |
-| P3-07 | Polish | S | No STOMP heartbeats |
-| P3-08 | Polish | S | `ipc/schema.json` was planned and never written |
-| P3-09 | 1.0 | M | Nothing checks the Java IPC constants against `ipc/*.h` |
-| P3-10 | Blocker | M | Not checked in the sandbox: the Spring wiring; keep CI's `daemon` job required |
-| P3-11 | Blocker | M | The daemon does not start on boot (phase 7's unit) |
-| P3-12 | Polish | S | What the daemon answers to SockJS's credentialed `GET /ws/info` from the development server's origin (`http://localhost:3000`) is unchecked; only the built app's `app://-` was run by hand (ROADMAP) |
-| P4-01 | 1.0 | L | The whole capture build order (ROADMAP 3, 4, 5) and its measurements |
-| P5-01 | Blocker | L | Electron 29 is out of support; recharts 2 is deprecated (move to 3) |
-| P5-02 | 1.0 | L | `react-scripts` is unmaintained and carries 35 of the 37 packages `npm audit` flags, all build and test tools: move to Vite |
-| P5-03 | 1.0 | S | No React error boundary |
-| P5-04 | Polish | S | The Appearance tab is a placeholder that mentions "Phase 5" |
-| P5-05 | Polish | S | Unused: `CategoryList.jsx`, `tray.js`, three API wrappers |
-| P5-06 | Polish | M | Styles are inline in the JSX |
-| P5-07 | Polish | M | Contrast of dim text, shared modal, focus return (ROADMAP) |
-| P5-08 | 1.0 | S | The packaged menu has Developer Tools (ROADMAP) |
-| P5-09 | Polish | M | No folder picker; scheduling needs a paused or failed download, and a repeating schedule drifts by an hour across a daylight-saving change (ROADMAP) |
-| P5-10 | 1.0 | M | No packaged build, icon or `chrome-sandbox` setup |
-| P5-11 | 1.0 | M | No end-to-end job: the daemon and the built page together |
-| P5-12 | Polish | S | When the daemon is lost, the rows keep showing the last state it reported and only the banner says the connection is gone: mark them stale (ROADMAP) |
-| P6-01 | 1.0 | L | The hand-off is not built: the extension does nothing yet (ROADMAP 4) |
-| P6-02 | Blocker | M | Apply the hand-off rules of VIDEO_CAPTURE section 11, loopback and private addresses first, together with the hand-off |
-| P6-03 | Blocker | M | The native-messaging manifest holds a placeholder path and extension ID |
-| P6-04 | Polish | M | Chromium only |
-| P6-05 | Polish | S | The popup shows a constant "Ready" |
-| P6-06 | Polish | S | Three one-line placeholder files |
-| P7-01 | Blocker | L | No build scripts, installer, unit, package or clean-machine test |
-| P7-02 | Polish | S | `build_grabber.sh` is obsolete |
-| X-01 | 1.0 | M | CI has no fuzzing, coverage, `clang-tidy`, `cppcheck`, SpotBugs, Python lint, `npm audit` or Java advisory check |
-| X-02 | Polish | S | Actions are pinned by tag, not by commit |
-| X-03 | 1.0 | M | The audit's fuzz harnesses are not in the repository (H1) |
-| X-04 | Polish | S | The version number is repeated by hand in each part |
+| ID | Class | Size | State | Item |
+|---|---|---|---|---|
+| P1-01 | 1.0 | S | fixed (`feat/core-protocol`) | Connection pool compiled and never called: use it (connection reuse) or delete it |
+| P1-02 | Polish | S | fixed (`feat/core-protocol`) | Absolute redirect targets are used as given |
+| P1-03 | Polish | S | fixed (`feat/core-protocol`) | `Content-Range` with a last byte at or past the total is accepted |
+| P1-04 | 1.0 | S | fixed (`feat/core-protocol`) | State PIE, RELRO and `BIND_NOW` in the Makefile and check the binary in CI; today they come from the compiler's defaults |
+| P2-01 | 1.0 | L | decided: frozen, not shipped | The engine is not linked into anything: decide, then wire it in or remove it |
+| P2-02 | 1.0 | M | deferred with BitTorrent | `piece_availability_` is never updated, so "rarest first" is lowest index first |
+| P2-03 | Polish | S | fixed (`feat/core-protocol`) | Peer, transaction and node IDs come from a 32-bit seed (and the peer ID from the clock); use `getrandom` |
+| P2-04 | 1.0 | L | deferred with BitTorrent | DHT announce and lookup are not implemented |
+| P2-05 | 1.0 | L | deferred with BitTorrent | No peer wire protocol: BitTorrent is a separate project |
+| P2-06 | Polish | S | done: dropped | FTP and QUIC were planned and not written: drop from the plan |
+| P2-07 | 1.0 | M | deferred with BitTorrent | Tracker requests (HTTP, UDP) have no test |
+| P3-01 | 1.0 | M | decided: Flyway | The SQL under `db/` does not build the schema and contradicts the entities |
+| P3-02 | 1.0 | M | decided: Flyway | `ddl-auto=update` decides the schema at start-up; there is no upgrade path |
+| P3-03 | Polish | S | decided: implement | `Category` is an unused entity |
+| P3-04 | 1.0 | S | open | Default log level is `DEBUG` |
+| P3-05 | Blocker | S | open | Default core path is `~/Desktop/fluxdm/core/fluxdm-core` |
+| P3-06 | 1.0 | M | decided: kept as given | A URL's password is stored as given in the database |
+| P3-07 | Polish | S | open | No STOMP heartbeats |
+| P3-08 | Polish | S | open | `ipc/schema.json` was planned and never written |
+| P3-09 | 1.0 | M | open | Nothing checks the Java IPC constants against `ipc/*.h` |
+| P3-10 | Blocker | M | open | Not checked in the sandbox: the Spring wiring; keep CI's `daemon` job required |
+| P3-11 | Blocker | M | open | The daemon does not start on boot (phase 7's unit) |
+| P3-12 | Polish | S | open | What the daemon answers to SockJS's credentialed `GET /ws/info` from the development server's origin (`http://localhost:3000`) is unchecked; only the built app's `app://-` was run by hand (ROADMAP) |
+| P4-01 | 1.0 | L | open | The whole capture build order (ROADMAP 3, 4, 5) and its measurements |
+| P5-01 | Blocker | L | open | Electron 29 is out of support; recharts 2 is deprecated (move to 3) |
+| P5-02 | 1.0 | L | open | `react-scripts` is unmaintained and carries 35 of the 37 packages `npm audit` flags, all build and test tools: move to Vite |
+| P5-03 | 1.0 | S | open | No React error boundary |
+| P5-04 | Polish | S | open | The Appearance tab is a placeholder that mentions "Phase 5" |
+| P5-05 | Polish | S | open | Unused: `CategoryList.jsx`, `tray.js`, three API wrappers |
+| P5-06 | Polish | M | open | Styles are inline in the JSX |
+| P5-07 | Polish | M | open | Contrast of dim text, shared modal, focus return (ROADMAP) |
+| P5-08 | 1.0 | S | decided: none at all | The packaged menu has Developer Tools (ROADMAP) |
+| P5-09 | Polish | M | open | No folder picker; scheduling needs a paused or failed download, and a repeating schedule drifts by an hour across a daylight-saving change (ROADMAP) |
+| P5-10 | 1.0 | M | open | No packaged build, icon or `chrome-sandbox` setup |
+| P5-11 | 1.0 | M | open | No end-to-end job: the daemon and the built page together |
+| P5-12 | Polish | S | open | When the daemon is lost, the rows keep showing the last state it reported and only the banner says the connection is gone: mark them stale (ROADMAP) |
+| P6-01 | 1.0 | L | open | The hand-off is not built: the extension does nothing yet (ROADMAP 4) |
+| P6-02 | Blocker | M | open | Apply the hand-off rules of VIDEO_CAPTURE section 11, loopback and private addresses first, together with the hand-off |
+| P6-03 | Blocker | M | open | The native-messaging manifest holds a placeholder path and extension ID |
+| P6-04 | Polish | M | decided: Firefox too | Chromium only |
+| P6-05 | Polish | S | open | The popup shows a constant "Ready" |
+| P6-06 | Polish | S | open | Three one-line placeholder files |
+| P7-01 | Blocker | L | open | No build scripts, installer, unit, package or clean-machine test |
+| P7-02 | Polish | S | open | `build_grabber.sh` is obsolete |
+| X-01 | 1.0 | M | open | CI has no fuzzing, coverage, `clang-tidy`, `cppcheck`, SpotBugs, Python lint, `npm audit` or Java advisory check |
+| X-02 | Polish | S | open | Actions are pinned by tag, not by commit |
+| X-03 | 1.0 | M | open | The audit's fuzz harnesses are not in the repository (H1) |
+| X-04 | Polish | S | open | The version number is repeated by hand in each part |

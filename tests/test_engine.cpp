@@ -10,7 +10,9 @@
 #include "../engine/include/TorrentEngine.hpp"
 #include "../engine/include/PeerDiscovery.hpp"
 
+#include <algorithm>
 #include <iostream>
+#include <set>
 #include <string>
 #include <vector>
 #include <cstring>
@@ -576,6 +578,66 @@ static void test_peer_discovery() {
     EXPECT(pex.size() == 12);  /* 2 peers × 6 bytes */
 }
 
+/* ── PeerDiscovery — identity ────────────────────────────────────────────── */
+/* A peer ID, a node ID and a transaction ID tell one party from another, and an answer from a forgery. They come
+ * from the kernel's random bytes, one identity to an object, and not from the clock or from a 32-bit seed: with the
+ * clock as the seed, every engine started in the same second had the same peer ID. */
+static void test_identity() {
+    SUITE("PeerDiscovery identity");
+
+    PeerDiscovery a(6881);
+    const std::string pid = a.peer_id();
+    EXPECT_EQ(pid.size(), size_t(20));
+    EXPECT(pid.compare(0, 8, "-FD0100-") == 0);
+    EXPECT(pid.size() == 20 && std::all_of(pid.begin() + 8, pid.end(), [](char c) { return c >= '0' && c <= '9'; }));
+    EXPECT(a.peer_id() == pid);                         /* the object's own, not made afresh at each use */
+    EXPECT(a.node_id() != NodeID{});                    /* and the node ID is not the zeroes it starts out as */
+
+    /* Objects made one after the other, within the same second, do not share an identity. 300 peer IDs of twelve
+     * digits collide by chance once in some twenty million runs. */
+    const int N = 300;
+    std::set<std::string> peer_ids;
+    std::set<NodeID>      node_ids;
+    std::set<uint8_t>     seen[20];
+    for (int i = 0; i < N; ++i) {
+        PeerDiscovery p(6881);
+        peer_ids.insert(p.peer_id());
+        node_ids.insert(p.node_id());
+        for (size_t k = 0; k < 20; ++k) seen[k].insert(p.node_id()[k]);
+    }
+    EXPECT_EQ(peer_ids.size(), size_t(N));
+    EXPECT_EQ(node_ids.size(), size_t(N));
+
+    /* All 20 bytes of a node ID vary: 300 draws from 256 values show about 177 of them, and a byte that was left
+     * unfilled shows one. */
+    size_t least = 256;
+    for (const auto& s : seen) least = std::min(least, s.size());
+    std::cout << "  ·  the least varied byte of the node IDs took " << least << " of 256 values\n";
+    EXPECT(least >= 100);
+
+    /* The digits of a peer ID are all about as likely as one another: a chi-square test over 240 000 of them, with
+     * 9 degrees of freedom. 50 is passed over by chance about once in nine million runs; a draw that took a byte
+     * modulo ten and so favoured six of the digits by one part in sixty-four gives about 90. */
+    const int M = 20000;
+    long counts[10] = {0}, malformed = 0, total = 0;
+    for (int i = 0; i < M; ++i) {
+        PeerDiscovery p(6881);
+        const std::string& id = p.peer_id();
+        if (id.size() != 20) { ++malformed; continue; }
+        for (size_t k = 8; k < 20; ++k) {
+            int d = id[k] - '0';
+            if (d < 0 || d > 9) { ++malformed; break; }
+            counts[d]++; ++total;
+        }
+    }
+    EXPECT_EQ(malformed, 0L);
+    const double expected = total / 10.0;
+    double chi2 = 0;
+    for (long c : counts) chi2 += (c - expected) * (c - expected) / (expected > 0 ? expected : 1);
+    std::cout << "  ·  chi-square of the digits: " << chi2 << " (9 degrees of freedom)\n";
+    EXPECT(total > 0 && chi2 < 50.0);
+}
+
 /* ── Summary ──────────────────────────────────────────────────────────────── */
 int main() {
     std::cout << "\n" BOLD CYAN " FluxDM Phase 2 — Engine Unit Tests" RESET "\n";
@@ -591,6 +653,7 @@ int main() {
     test_untrusted_input();
     test_piece_selection();
     test_peer_discovery();
+    test_identity();
 
     std::cout << "\n" BOLD CYAN "─────────────────────────────" RESET "\n";
     std::cout << BOLD "  Results" RESET "\n";

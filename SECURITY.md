@@ -61,6 +61,42 @@ time to fix the problem before you disclose it.
   that was requested, frame magic, version and length, URL and path lengths, embedded NUL bytes, and
   the structure of a `.fluxpart` file before any of it is used. The decoders are tested with garbage,
   truncated and oversized input under AddressSanitizer and UndefinedBehaviorSanitizer.
+- **The core is built hardened, and the build is checked.** A position-independent executable with full RELRO,
+  a non-executable stack, the stack protector and stack-clash protection, fortified libc calls and, on x86-64,
+  control-flow protection (IBT and shadow stack). The flags are written in `core/Makefile` and not left to
+  the compiler's defaults, and `tests/check_binary.sh` reads each property back from the built file, in CI too.
+- **The core gives up what a downloader never needs.** Before it reads anything from outside, the core sets
+  `no_new_privs` and installs a seccomp filter that refuses, with `EPERM`, the system calls it has no use for:
+  `execve` and `execveat`; `ptrace` and the other ways into a process; namespaces (`unshare`, `setns`, `clone`
+  with a `CLONE_NEW*` flag) and mounts; kernel modules, `kexec`, `reboot`; `bpf`, `perf_event_open`,
+  `userfaultfd`, `io_uring` and keyrings; the clock and the host name; the `ioctl` calls that type into the
+  terminal the core was started from; and sockets of any family but `AF_UNIX`, `AF_INET`, `AF_INET6` and
+  `AF_NETLINK`. A call made through another architecture's system call table ends the process. So a flaw in a
+  parser could not be turned into a shell by the usual routes. It is a deny-list on purpose: an allow-list is
+  stronger on paper, and breaks on the first libc, name-service module or kernel that makes a call nobody listed,
+  which for a daemon on a desktop means a download manager that stops working after an update. The filter does
+  not limit the files the core can touch or the network it can reach: those are the job of the folder it
+  writes to and of the host gate. `--no-seccomp` or `FLUXDM_NO_SECCOMP=1` turns the filter off (for a debugger,
+  say); `no_new_privs` stays on either way, and a kernel that has no seccomp leaves the core running with a
+  line in its log. `tests/test_unit_sandbox.c` states every refused call on its own, apart from the source;
+  `tests/mutation_sandbox.py` breaks the filter 16 ways to show that the suite notices; and the behaviour suite
+  makes three of the calls from inside a download worker of the shipped binary, with and without the filter.
+- **The core limits what a client can make it hold.** At most 256 downloads run at once (`--max-downloads`, up to
+  4096): each one holds a thread and up to 64 sockets and their buffers, and a `START` or `RESUME` past the limit
+  is refused with a message that names it, so a client that loops cannot use up the machine's memory or
+  descriptors. A file is refused before the disk is asked for the space when it cannot fit (see
+  [ARCHITECTURE.md](docs/ARCHITECTURE.md)), and the other bounds are in the table of limits in
+  [IPC_PROTOCOL.md](docs/IPC_PROTOCOL.md#limits-and-back-pressure).
+- **A kept connection is used only for what it was made for.** Idle connections are matched on host name, port and
+  scheme (and, inside one download, on the peer address that answered its probe): an https connection, verified
+  against its host name when it was made, is never used for another name, and one made for `localhost` is never
+  used for `127.0.0.1`. Credentials are not part of a connection: every request carries its own `Authorization`
+  header, to the host named in its URL and to no other. A connection is looked at before it is used, and one whose
+  server has hung up or sent something nobody asked for is closed; a response that is not exactly as long as its
+  headers said, or a server that says it is closing, keeps the connection out of the pool; the ones kept for a
+  server that answers `429` or `503` are closed at once; and every one of them is closed when the core stops.
+  A response that arrives on a reused connection is checked like any other (status, byte range, size). They are
+  kept for 10 seconds by default; `--idle-timeout 0` turns reuse off.
 - **A resume is refused when the remote file changed** (validator and size mismatch), so a partial
   file is never spliced with a different version of the file.
 - **The resume file is private and holds no password.** `<download>.fluxpart` is created mode `0600`, is

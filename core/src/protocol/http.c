@@ -100,6 +100,48 @@ static void lower_host(char *host) {
     for (; *host; host++) *host = (char)tolower((unsigned char)*host);
 }
 
+/* Remove the "." and ".." segments of the path part of `path` in place (RFC 3986 section 5.2.4); the query is
+ * kept as it is. `path` starts with '/'. The result is never longer than the input, so it always fits. A ".."
+ * cannot climb above the root, and only the literal dots are segments: "%2e%2e" is a name, as it is to curl.
+ * Empty segments ("//") stay, because servers tell "/a//b" from "/a/b". */
+static void remove_dot_segments(char *path) {
+    char  query[FLUX_MAX_URL];
+    char *q = strchr(path, '?');
+    query[0] = '\0';
+    if (q) { snprintf(query, sizeof(query), "%s", q); *q = '\0'; }
+
+    char   out[FLUX_MAX_URL];
+    size_t o = 0;
+    const char *p = path;
+    while (*p) {
+        const char *seg  = p + 1;                         /* p points at '/' */
+        const char *end  = strchr(seg, '/');
+        size_t      slen = end ? (size_t)(end - seg) : strlen(seg);
+
+        if (slen == 1 && seg[0] == '.') {
+            if (!end) out[o++] = '/';
+        } else if (slen == 2 && seg[0] == '.' && seg[1] == '.') {
+            while (o > 0 && out[o - 1] != '/') o--;
+            if (o > 0) o--;
+            if (!end) out[o++] = '/';
+        } else {
+            out[o++] = '/';
+            memcpy(out + o, seg, slen);
+            o += slen;
+        }
+        p = end ? end : seg + slen;
+    }
+    if (o == 0) out[o++] = '/';
+    out[o] = '\0';
+
+    size_t olen = strlen(out);
+    size_t qlen = strlen(query);
+    if (olen + qlen >= FLUX_MAX_URL) qlen = FLUX_MAX_URL - 1 - olen;
+    memcpy(path, out, olen);
+    memcpy(path + olen, query, qlen);
+    path[olen + qlen] = '\0';
+}
+
 int http_url_parse(const char *url_in, http_url_t *out) {
     memset(out, 0, sizeof(*out));
     if (!url_in) return url_err("URL is empty", url_in);
@@ -193,6 +235,7 @@ int http_url_parse(const char *url_in, http_url_t *out) {
     if (append_encoded(out->path, sizeof(out->path), &pos, rest, strlen(rest)) < 0)
         return url_err("URL path too long", url);
     out->path[pos] = '\0';
+    remove_dot_segments(out->path);             /* so a redirect target that arrives whole is cleaned like a merged one */
     return 0;
 }
 
@@ -207,45 +250,6 @@ int http_host_header(const http_url_t *u, char *out, size_t cap) {
     if (u->port == def) n = snprintf(out, cap, v6 ? "[%s]" : "%s", u->host);
     else                n = snprintf(out, cap, v6 ? "[%s]:%u" : "%s:%u", u->host, u->port);
     return (n < 0 || (size_t)n >= cap) ? -1 : n;
-}
-
-/* Collapse "." and ".." segments in the path part of `path` (query kept). */
-static void remove_dot_segments(char *path) {
-    char  query[FLUX_MAX_URL];
-    char *q = strchr(path, '?');
-    query[0] = '\0';
-    if (q) { snprintf(query, sizeof(query), "%s", q); *q = '\0'; }
-
-    char   out[FLUX_MAX_URL];
-    size_t o = 0;
-    const char *p = path;
-    while (*p) {
-        const char *seg  = p + 1;                         /* p points at '/' */
-        const char *end  = strchr(seg, '/');
-        size_t      slen = end ? (size_t)(end - seg) : strlen(seg);
-
-        if (slen == 1 && seg[0] == '.') {
-            if (!end) out[o++] = '/';
-        } else if (slen == 2 && seg[0] == '.' && seg[1] == '.') {
-            while (o > 0 && out[o - 1] != '/') o--;
-            if (o > 0) o--;
-            if (!end) out[o++] = '/';
-        } else {
-            out[o++] = '/';
-            memcpy(out + o, seg, slen);
-            o += slen;
-        }
-        p = end ? end : seg + slen;
-    }
-    if (o == 0) out[o++] = '/';
-    out[o] = '\0';
-
-    size_t olen = strlen(out);
-    size_t qlen = strlen(query);
-    if (olen + qlen >= FLUX_MAX_URL) qlen = FLUX_MAX_URL - 1 - olen;
-    memcpy(path, out, olen);
-    memcpy(path + olen, query, qlen);
-    path[olen + qlen] = '\0';
 }
 
 /* Parse an absolute redirect target. The credentials of `base` are carried
@@ -346,7 +350,7 @@ static size_t base64_encode(const char *in, size_t len, char *out, size_t cap) {
 }
 
 int http_build_get(char *buf, size_t cap, const http_url_t *u,
-                   int ranged, uint64_t first, uint64_t last) {
+                   int ranged, uint64_t first, uint64_t last, int reuse) {
     char host[320];
     if (http_host_header(u, host, sizeof(host)) < 0) return -1;
 
@@ -372,10 +376,9 @@ int http_build_get(char *buf, size_t cap, const http_url_t *u,
         "User-Agent: " HTTP_USER_AGENT "\r\n"
         "Accept: */*\r\n"
         "Accept-Encoding: identity\r\n"
-        "%s%s"
-        "Connection: close\r\n"
+        "%s%s%s"
         "\r\n",
-        u->path, host, auth, range);
+        u->path, host, auth, range, reuse ? "" : "Connection: close\r\n");
     return (n < 0 || (size_t)n >= cap) ? -1 : n;
 }
 
@@ -424,41 +427,84 @@ static int list_has_token(const char *v, size_t len, const char *tok) {
     return 0;
 }
 
-/* Content-Range forms: S-E/T (known total), S-E/? (unknown total), ?/T (unsatisfied, 416)
- * where ? is the literal asterisk. */
-static int parse_content_range(http_response_t *r, const char *v, size_t len) {
+/* "Keep-Alive: timeout=5, max=1000": a comma-separated list of name=value pairs, a value possibly quoted. Names it
+ * does not know are skipped. */
+static void parse_keepalive_params(http_response_t *r, const char *v, size_t len) {
+    size_t i = 0;
+    while (i < len) {
+        while (i < len && (v[i] == ' ' || v[i] == '\t' || v[i] == ',')) i++;
+        size_t ks = i;
+        while (i < len && v[i] != '=' && v[i] != ',') i++;
+        size_t ke = i;
+        while (ke > ks && (v[ke - 1] == ' ' || v[ke - 1] == '\t')) ke--;
+
+        size_t vs = i, ve = i;
+        if (i < len && v[i] == '=') {
+            vs = ++i;
+            while (i < len && v[i] != ',') i++;
+            ve = i;
+            while (vs < ve && (v[vs] == ' ' || v[vs] == '\t')) vs++;
+            while (ve > vs && (v[ve - 1] == ' ' || v[ve - 1] == '\t')) ve--;
+            if (ve - vs >= 2 && v[vs] == '"' && v[ve - 1] == '"') { vs++; ve--; }
+        }
+
+        uint64_t n;
+        if (name_is(v + ks, ke - ks, "timeout") && parse_u64(v + vs, ve - vs, &n) == 0) {
+            r->has_keepalive_timeout = 1;
+            r->keepalive_timeout_s   = n > 86400 ? 86400 : (uint32_t)n;
+        } else if (name_is(v + ks, ke - ks, "max") && parse_u64(v + vs, ve - vs, &n) == 0) {
+            r->has_keepalive_max = 1;
+            r->keepalive_max     = n > 1000000000u ? 1000000000u : (uint32_t)n;
+        }
+    }
+}
+
+/* One Content-Range value (RFC 9110 section 14.4), as it was written. */
+typedef struct {
+    uint8_t  unsat;             /* the 416 form: an asterisk, a slash and the complete length */
+    uint8_t  total_known;       /* 0 when the complete length is an asterisk                 */
+    uint64_t start, end, total;
+} crange_t;
+
+/* The forms are "bytes S-E/T", the same with an asterisk for T (the length is not known) and, on a 416, "bytes"
+ * followed by an asterisk and "/T". 0 when the value is well formed and can be true; -1 when it is not. The RFC calls a value invalid when its last byte comes before its first or when the
+ * complete length is not larger than the last byte ("bytes 0-99/50", and also "bytes 0-99/99": the last byte of a
+ * file of T bytes is T - 1). A last byte of 2^64 - 1 is refused as well: S-E would not have a length that fits. */
+static int parse_content_range(crange_t *c, const char *v, size_t len) {
+    memset(c, 0, sizeof(*c));
     if (len < 7 || strncasecmp(v, "bytes", 5) != 0) return -1;
     size_t i = 5;
+    if (v[i] != ' ' && v[i] != '\t') return -1;            /* "bytes0-1/2" is not the unit followed by a range */
     while (i < len && (v[i] == ' ' || v[i] == '\t')) i++;
 
     if (i < len && v[i] == '*') {                          /* unsatisfied: asterisk/N */
         i++;
         if (i >= len || v[i] != '/') return -1;
-        uint64_t total;
-        if (parse_u64(v + i + 1, len - i - 1, &total) < 0) return -1;
-        r->content_range_unsat = 1;
-        r->content_range_total = total;
-        r->has_content_range   = 1;
+        if (parse_u64(v + i + 1, len - i - 1, &c->total) < 0) return -1;
+        c->unsat       = 1;
+        c->total_known = 1;
         return 0;
     }
 
     size_t d1 = i;
     while (i < len && v[i] >= '0' && v[i] <= '9') i++;
-    uint64_t s, e;
-    if (parse_u64(v + d1, i - d1, &s) < 0 || i >= len || v[i] != '-') return -1;
+    if (parse_u64(v + d1, i - d1, &c->start) < 0 || i >= len || v[i] != '-') return -1;
     size_t d2 = ++i;
     while (i < len && v[i] >= '0' && v[i] <= '9') i++;
-    if (parse_u64(v + d2, i - d2, &e) < 0 || i >= len || v[i] != '/' || e < s) return -1;
+    if (parse_u64(v + d2, i - d2, &c->end) < 0 || i >= len || v[i] != '/') return -1;
     i++;
-    uint64_t total = 0;
-    if (i < len && v[i] == '*') total = 0;
-    else if (parse_u64(v + i, len - i, &total) < 0) return -1;
+    if (c->end < c->start || c->end == UINT64_MAX) return -1;
 
-    r->content_range_start = s;
-    r->content_range_end   = e;
-    r->content_range_total = total;
-    r->has_content_range   = 1;
+    if (i + 1 == len && v[i] == '*') return 0;             /* an asterisk: the length is not known */
+    if (parse_u64(v + i, len - i, &c->total) < 0) return -1;
+    if (c->end >= c->total) return -1;                     /* the last byte is not inside the file */
+    c->total_known = 1;
     return 0;
+}
+
+static int crange_same(const crange_t *a, const crange_t *b) {
+    return a->unsat == b->unsat && a->total_known == b->total_known && a->start == b->start &&
+           a->end == b->end && a->total == b->total;
 }
 
 int http_parse_head(http_response_t *r, const char *buf, size_t len) {
@@ -502,7 +548,10 @@ int http_parse_head(http_response_t *r, const char *buf, size_t len) {
     if (ll > 13) copy_trunc(r->reason, sizeof(r->reason), p + 13, ll - 13);
 
     /* ── Header fields ────────────────────────────────────────────────────── */
-    int conn_close = 0, conn_keepalive = 0;
+    int      conn_close = 0, conn_keepalive = 0;
+    int      cr_seen = 0, cr_bad = 0;           /* Content-Range: a field was read; one was not believed */
+    crange_t cr;
+    memset(&cr, 0, sizeof(cr));
     p = eol + 1;
     while (p < limit) {
         eol = memchr(p, '\n', (size_t)(limit - p));
@@ -537,15 +586,21 @@ int http_parse_head(http_response_t *r, const char *buf, size_t len) {
                 r->has_content_length = 1;
                 r->content_length     = cl;
             } else if (name_is(name, nlen, "content-range")) {
-                if (parse_content_range(r, v, vlen) < 0) {
-                    flux_set_error(FLUX_ERR_HTTP_PARSE, "invalid Content-Range");
-                    return -1;
-                }
+                /* A value that cannot be true is not an error of the whole response: the response simply claims
+                 * no range (content_range_bad), and whoever asked for one decides what that means to them. Two
+                 * fields that disagree are believed neither. */
+                crange_t c;
+                if (parse_content_range(&c, v, vlen) < 0)               cr_bad = 1;
+                else if (cr_seen && !cr_bad && !crange_same(&cr, &c))   cr_bad = 1;
+                else                                                    cr = c;
+                cr_seen = 1;
             } else if (name_is(name, nlen, "transfer-encoding")) {
                 if (list_has_token(v, vlen, "chunked")) r->chunked = 1;
             } else if (name_is(name, nlen, "connection")) {
                 if (list_has_token(v, vlen, "close"))      conn_close = 1;
                 if (list_has_token(v, vlen, "keep-alive")) conn_keepalive = 1;
+            } else if (name_is(name, nlen, "keep-alive")) {
+                parse_keepalive_params(r, v, vlen);
             } else if (name_is(name, nlen, "accept-ranges")) {
                 r->accept_ranges = list_has_token(v, vlen, "bytes") ? 1 : 0;
             } else if (name_is(name, nlen, "retry-after")) {
@@ -564,7 +619,21 @@ int http_parse_head(http_response_t *r, const char *buf, size_t len) {
         p = eol + 1;
     }
 
+    if (cr_bad) {
+        r->content_range_bad = 1;
+    } else if (cr_seen) {
+        r->has_content_range       = 1;
+        r->content_range_unsat     = cr.unsat;
+        r->content_range_start     = cr.start;
+        r->content_range_end       = cr.end;
+        r->content_range_total     = cr.total;
+        r->content_range_total_known = cr.total_known;
+    }
+
     r->keepalive = (r->version_minor >= 1) ? (uint8_t)!conn_close : (uint8_t)conn_keepalive;
+    /* Two framings for one body (RFC 9112 6.3): the chunks win, but a message like that may be an attempt at response
+     * splitting, and nothing that follows it on the connection can be trusted. */
+    if (r->chunked && r->has_content_length) r->keepalive = 0;
     return (int)end;
 }
 
@@ -581,6 +650,11 @@ int flux_http_read_head(flux_conn_t *conn, http_response_t *out) {
          * one on the same connection: skip them. 101 cannot be answered to a GET
          * and is handed up as an error. */
         if (out->status >= 100 && out->status < 200 && out->status != 101) continue;
+
+        conn->keepalive     = out->keepalive;
+        conn->idle_hint_ms  = !out->has_keepalive_timeout ? 0
+                            : out->keepalive_timeout_s ? out->keepalive_timeout_s * 1000u : 1u;   /* 0 s: "no time at all" */
+        conn->requests_left = out->has_keepalive_max ? out->keepalive_max : UINT32_MAX;
         return 1;
     }
 }

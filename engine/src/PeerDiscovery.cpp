@@ -3,6 +3,7 @@
 #include "../include/PeerDiscovery.hpp"
 #include "../include/TorrentEngine.hpp"
 
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <netinet/in.h>
@@ -13,15 +14,37 @@
 #include <cerrno>
 #include <cstring>
 #include <cstdlib>
-#include <ctime>
 #include <sstream>
 #include <iomanip>
 #include <algorithm>
 #include <stdexcept>
 #include <chrono>
-#include <random>
 
 namespace fluxdm {
+
+namespace {
+
+/* Fill buf with n bytes from the kernel's random source.
+ *
+ * Peer IDs, node IDs and transaction IDs are what tells one party from another and an answer from a forgery, so
+ * an outsider who can guess one can pose as us or answer in the tracker's name. They come from the kernel and from
+ * nothing else: a generator seeded with 32 bits, or with the clock, has at most 2^32 values, and two engines
+ * started in the same second would share a peer ID. When the kernel cannot supply the bytes this throws; it does
+ * not fall back to something guessable. */
+void fill_random(void* buf, size_t n) {
+    auto* p = static_cast<uint8_t*>(buf);
+    while (n > 0) {
+        ssize_t got = getrandom(p, n, 0);
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            throw std::runtime_error(std::string("no random bytes from the kernel: ") + std::strerror(errno));
+        }
+        p += got;
+        n -= static_cast<size_t>(got);
+    }
+}
+
+} /* namespace */
 
 /* ══════════════════════════════════════════════════════════════════════════
  * Static helpers
@@ -35,18 +58,22 @@ int64_t PeerDiscovery::now_unix() {
 
 NodeID PeerDiscovery::random_node_id() {
     NodeID id;
-    std::mt19937_64 rng(std::random_device{}());
-    std::uniform_int_distribution<uint8_t> dist(0, 255);
-    for (auto& b : id) b = dist(rng);
+    fill_random(id.data(), id.size());
     return id;
 }
 
 std::string PeerDiscovery::make_peer_id() {
     /* FluxDM client identifier: -FD0100-<12 random digits> */
     std::string pid = "-FD0100-";
-    std::mt19937 rng(static_cast<uint32_t>(std::time(nullptr)));
-    std::uniform_int_distribution<int> d(0, 9);
-    for (int i = 0; i < 12; ++i) pid += static_cast<char>('0' + d(rng));
+    while (pid.size() < 20) {
+        uint8_t b[16];
+        fill_random(b, sizeof b);
+        for (uint8_t v : b) {
+            /* 250 is a multiple of ten: bytes 250 to 255 are thrown away so that no digit is likelier than another */
+            if (v >= 250 || pid.size() == 20) continue;
+            pid += static_cast<char>('0' + v % 10);
+        }
+    }
     return pid;
 }
 
@@ -62,7 +89,8 @@ TrackerType PeerDiscovery::infer_tracker_type(const std::string& url) {
 
 PeerDiscovery::PeerDiscovery(uint16_t listen_port)
     : listen_port_(listen_port),
-      my_node_id_(random_node_id()) {}
+      my_node_id_(random_node_id()),
+      my_peer_id_(make_peer_id()) {}
 
 PeerDiscovery::~PeerDiscovery() { stop(); }
 
@@ -291,6 +319,17 @@ bool PeerDiscovery::http_announce(Tracker& t, const AnnounceRequest& req) {
  * ══════════════════════════════════════════════════════════════════════════ */
 
 bool PeerDiscovery::udp_announce(Tracker& t, const AnnounceRequest& req) {
+    /* The transaction IDs of the two requests are drawn first, before a socket or an address is held, so that a
+     * kernel with no bytes to give ends the announce with nothing to clean up. */
+    uint32_t connect_tid = 0, announce_tid = 0;
+    try {
+        fill_random(&connect_tid,  sizeof connect_tid);
+        fill_random(&announce_tid, sizeof announce_tid);
+    } catch (const std::exception& e) {
+        t.error_msg = e.what();
+        return false;
+    }
+
     /* Parse udp://host:port/announce */
     std::string url = t.url;
     if (url.substr(0,6) == "udp://") url = url.substr(6);
@@ -324,8 +363,7 @@ bool PeerDiscovery::udp_announce(Tracker& t, const AnnounceRequest& req) {
 
     /* ── Step 1: Connect request ─────────────────────────────────── */
     /* Magic connection ID: 0x41727101980 */
-    std::mt19937 rng(std::random_device{}());
-    uint32_t transaction_id = rng();
+    uint32_t transaction_id = connect_tid;
     uint8_t connect_req[16]{};
     uint64_t magic = 0x41727101980ULL;
     /* Pack big-endian */
@@ -368,7 +406,7 @@ bool PeerDiscovery::udp_announce(Tracker& t, const AnnounceRequest& req) {
     /* action = 1 (announce) */
     announce_req[11] = 1;
     /* transaction_id */
-    transaction_id = rng();
+    transaction_id = announce_tid;
     announce_req[12] = (transaction_id >> 24) & 0xFF;
     announce_req[13] = (transaction_id >> 16) & 0xFF;
     announce_req[14] = (transaction_id >>  8) & 0xFF;
@@ -561,9 +599,10 @@ void PeerDiscovery::tracker_loop() {
                 if (t.is_due(now) && t.reachable) due.push_back(&t);
         }
 
-        /* Announce with empty request (periodic re-announce) */
+        /* Announce with empty request (periodic re-announce). The peer ID is the one made when this object was,
+         * as BEP 3 has it: a new one every round made one client look like a new peer to the tracker each time. */
         AnnounceRequest req;
-        req.peer_id = make_peer_id();
+        req.peer_id = my_peer_id_;
         req.port    = listen_port_;
         req.want    = 50;
 

@@ -13,8 +13,10 @@ bandwidth limits, pause / resume (also while probing),
 cancel cleanup, checksums, resume after SIGKILL / SIGTERM / shutdown (including
 a changed remote file), duplicate detection, failure paths, concurrency, IPC
 robustness (garbage, oversized frames, slow readers, client limits), disk
-errors, and fd / thread leaks.
+errors and disk space, the sandbox (no_new_privs and the system call filter, seen from outside and from inside a worker
+thread), and fd / thread leaks.
 """
+import errno
 import os
 import re
 import resource
@@ -130,6 +132,26 @@ def fresh_core(**kw):
 
 # ═══ Identity ═════════════════════════════════════════════════════════════════
 PROJECT = Path(__file__).resolve().parent.parent
+
+
+def build_shim(name):
+    """Compile tests/<name>.c into a library that can be preloaded into a core. None without a C compiler."""
+    cc = shutil.which("gcc") or shutil.which("cc")
+    if not cc:
+        return None
+    lib = ROOT / f"{name}.so"
+    done = subprocess.run([cc, "-shared", "-fPIC", "-O1", "-o", str(lib), str(PROJECT / "tests" / f"{name}.c"), "-ldl", "-lpthread"],
+                          capture_output=True)
+    return lib if done.returncode == 0 else None
+
+
+def shim_env(extra=None):
+    """The environment for a core with a shim preloaded. A sanitizer build checks that its runtime is the first library
+    loaded and has to be told that a preloaded one is fine."""
+    asan = os.environ.get("ASAN_OPTIONS", "")
+    env = {"ASAN_OPTIONS": (asan + ":" if asan else "") + "verify_asan_link_order=0"}
+    env.update(extra or {})
+    return env
 
 
 def project_version():
@@ -276,7 +298,9 @@ def test_url_forms():
 
     mkfile("a/b/c/deep.bin", 300 * 1024)
     dl, res, dest = fetch(c, site, "/a/b/c/../c/deep.bin", segments=2)
-    expect(completed(res) or (res and res[0] == "error"), "dot-segments in the path are handled without a crash", res)
+    verify("dot segments in the address are removed before the request goes out", c, dl, res, dest, "a/b/c/deep.bin")
+    raw = [r[1] for r in site.requests() if "/./" in r[1] or "/../" in r[1] or r[1].endswith("/..")]
+    expect(not raw, "...the server never saw one", raw)
     c.close()
     site.stop()
 
@@ -297,6 +321,17 @@ def test_redirects():
     dl, res, dest = fetch(c, site, "/seven", segments=4)
     verify("307", c, dl, res, dest, "redir.bin")
 
+    # An absolute target is cleaned like a relative one: nobody should have to rely on the next server to resolve it.
+    mkfile("d1/dots.bin", 700 * 1024)
+    site.set("/to-dots", redirect=(302, f"http://127.0.0.1:{site.port}/d1/./d2/../dots.bin"))
+    site.set("/to-dots-scheme-relative", redirect=(301, f"//127.0.0.1:{site.port}/d1/d2/../../d1/dots.bin"))
+    n0 = site.log_len()
+    for path in ("/to-dots", "/to-dots-scheme-relative"):
+        dl, res, dest = fetch(c, site, path, segments=3)
+        verify(f"{path}: an absolute target with dot segments reaches the file", c, dl, res, dest, "d1/dots.bin")
+    seen = {r[1] for r in site.requests() [n0:]}
+    expect(not [p for p in seen if "/./" in p or "/../" in p], "...and the server never saw a dot segment", sorted(seen))
+
     site.set("/loop", redirect=(302, "/loop"))
     dl, res, dest = fetch(c, site, "/loop", segments=2, timeout=60)
     expect(res and res[0] == "error" and res[1]["code"] == ERR["NETWORK"],
@@ -304,6 +339,40 @@ def test_redirects():
     expect(not dest.exists(), "...and leaves no output file")
     c.close()
     site.stop()
+
+
+def test_content_range_lies():
+    info("Content-Range that cannot be true")
+    size = 400 * 1024
+    mkfile("lie.bin", size)
+    c = CORE.connect()
+
+    # Every 206 says the file is 5 bytes long and that more than that was sent. Nothing about it can be believed, so
+    # the core must not size the download from it: it asks for the file again without a range and gets all of it.
+    site = Site(SRV, crange=lambda first, last, total: f"bytes {first}-{last + 9}/5")
+    dl, res, dest = fetch(c, site, "/lie.bin", segments=4)
+    verify("an impossible Content-Range on the probe: one plain stream, the right bytes", c, dl, res, dest, "lie.bin")
+    plain = [r for r in site.requests("/lie.bin", "GET") if not r[2]]
+    expect(plain, "...fetched without a Range header", site.requests("/lie.bin"))
+    site.stop()
+
+    # The probe is told the truth and the segments are lied to: the download ends with a range error instead of
+    # trusting what it was sent (it was started, so its partial file and resume file stay for a later try).
+    def lie_after_probe(first, last, total):
+        return f"bytes {first}-{last}/{total}" if first == 0 and last == 0 else f"bytes {first}-{last}/{last}"
+    mkfile("lie_seg.bin", (1 << 20) + 17)               # big enough to be split: the segments ask for ranges
+    site = Site(SRV, crange=lie_after_probe)
+    dl, res, dest = fetch(c, site, "/lie_seg.bin", segments=4, timeout=60)
+    expect(res and res[0] == "error" and res[1]["code"] == ERR["RANGE"],
+           "an impossible Content-Range on a segment ends the download with a range error", res)
+    site.stop()
+
+    # An honest server that sends the last byte of the file: "bytes N-1 / N" is exactly as large as it may be.
+    site = Site(SRV)
+    dl, res, dest = fetch(c, site, "/lie.bin", segments=4)
+    verify("a last byte equal to the total minus one is fine", c, dl, res, dest, "lie.bin")
+    site.stop()
+    c.close()
 
 
 def test_basic_auth():
@@ -886,6 +955,769 @@ def test_disk_errors():
     site.stop()
 
 
+# ═══ Disk space ═══════════════════════════════════════════════════════════════
+def test_disk_space():
+    info("Disk space: a file that cannot fit is refused before anything is downloaded, and nothing is left behind")
+    shim = build_shim("shim_disk")
+    if shim is None:
+        warn("no C compiler: the cases that need a file system without fallocate are skipped")
+        return
+
+    # A file a gigabyte bigger than the disk can take. It is sparse, so it costs nothing here, whatever its size.
+    need = (shutil.disk_usage(OUT).free + (1 << 30) + 4095) & ~4095
+    hole = SRV / "hole.bin"
+    have_hole = need <= (8 << 40)
+    if have_hole:
+        try:
+            with open(hole, "wb") as f:
+                f.truncate(need)
+        except OSError:
+            have_hole = False
+    if not have_hole:
+        warn("cannot make a sparse file bigger than the free space here: the 'does not fit' cases are skipped")
+
+    def leftovers(dest):
+        return sorted(p.name for p in OUT.iterdir() if p.name.startswith(dest.name))
+
+    def start(path, env, wait=20):
+        """START a download on a core with the shim in it. res is the refusal ("error", dict(code, msg)) if there was
+        one within `wait` seconds, else None. The server stalls each connection after 64 KiB, so a core that goes on
+        after all neither finishes nor fills the disk."""
+        site = Site(SRV)
+        site.hold(path, after=64 * 1024, chunk=32768)
+        core = fresh_core(preload=str(shim), env=shim_env(env))
+        c = core.connect()
+        dl, dest = nid(), outpath("hole")
+        t0 = time.time()
+        typ, pl = c.start(dl, site.url(path), dest, segments=4)
+        if typ == RSP_ERROR:
+            code, msg = parse_error(pl)
+            res = ("error", dict(code=code, msg=msg))
+        else:
+            res = c.wait_terminal(dl, wait)
+        return core, c, site, dl, dest, res, time.time() - t0
+
+    def holds_output(core):
+        """What the core still has open under the output directory (a removed file shows as "... (deleted)")."""
+        held = []
+        for fd in os.listdir(f"/proc/{core.pid}/fd"):
+            try:
+                target = os.readlink(f"/proc/{core.pid}/fd/{fd}")
+            except OSError:
+                continue
+            if target.startswith(str(OUT)):
+                held.append(target)
+        return held
+
+    def stop(core, c, site):
+        site.release.set()
+        c.close()
+        core.stop()
+        site.stop()
+
+    def refused_whole(label, path, env, size):
+        core, c, site, dl, dest, res, took = start(path, env)
+        try:
+            expect(res is not None and res[0] == "error" and res[1]["code"] == ERR["DISK"],
+                   f"{label}: refused with a DISK error", res)
+            msg = res[1]["msg"] if res and res[0] == "error" else ""
+            expect(str(size) in msg, f"{label}: the message says how big the file is", msg)
+            expect(took < 15, f"{label}: ... at once ({took:.1f}s), not after the disk filled")
+            expect(site.sent_bytes(path) < (1 << 20), f"{label}: ... before the server sent the file", site.sent_bytes(path))
+            expect(leftovers(dest) == [], f"{label}: no empty or partial file is left at the destination", leftovers(dest))
+            expect(holds_output(core) == [], f"{label}: ... and the core holds no descriptor to it", holds_output(core))
+            expect(core.alive(), f"{label}: the core is still running")
+
+            # The path is nobody's now. If something else is put there, cancelling the failed download must not delete it.
+            dest.write_text("kept")
+            c.cancel(dl)
+            time.sleep(0.2)
+            expect(dest.exists() and dest.read_text() == "kept",
+                   f"{label}: cancelling the failed download leaves a file that was put at its path since")
+            return msg
+        finally:
+            stop(core, c, site)
+
+    if have_hole:
+        msg = refused_whole("no fallocate, no room", "/hole.bin", {"FLUXSHIM_FALLOCATE": "unsupported"}, need)
+        expect("free space" in msg, "no fallocate, no room: the message is about free space", msg)
+
+        # A file system that reports no capacity (some FUSE and phone mounts), or cannot say, has not said it is full.
+        for how, what in (("zero", "capacity reported as zero"), ("error", "capacity not available")):
+            core, c, site, dl, dest, res, took = start("/hole.bin", {"FLUXSHIM_FALLOCATE": "unsupported", "FLUXSHIM_STATVFS": how}, wait=2)
+            try:
+                expect(res is None, f"{what}: the download is accepted, not refused", res)
+                expect(c.wait_done(dl, 32 * 1024, 20), f"{what}: ... and starts to download")
+                c.cancel(dl)
+                for _ in range(100):
+                    if not dest.exists():
+                        break
+                    time.sleep(0.05)
+                expect(not dest.exists(), f"{what}: cancelling it removes the sparse file", leftovers(dest))
+            finally:
+                stop(core, c, site)
+        hole.unlink()
+
+    # The space is there when the core looks and gone when it asks for it (another writer, a quota): fallocate takes
+    # part of it and fails. Whatever it took has to be given back, and the empty file has to go.
+    part = SRV / "part.bin"
+    with open(part, "wb") as f:
+        f.truncate(300 << 20)
+    before = shutil.disk_usage(OUT).free
+    if before > (2 << 30):
+        core, c, site, dl, dest, res, took = start("/part.bin", {"FLUXSHIM_FALLOCATE": "partial"})
+        try:
+            expect(res is not None and res[0] == "error" and res[1]["code"] == ERR["DISK"],
+                   "fallocate fails after taking 256 MiB: refused with a DISK error", res)
+            expect(leftovers(dest) == [], "... and no file is left at the destination", leftovers(dest))
+            expect(holds_output(core) == [], "... and the core holds no descriptor to it", holds_output(core))
+            time.sleep(0.3)
+            lost = before - shutil.disk_usage(OUT).free
+            expect(lost < (64 << 20), f"... and the 256 MiB it took are free again (the disk lost {lost >> 20} MiB)", lost)
+            expect(core.alive(), "... and the core is still running")
+        finally:
+            stop(core, c, site)
+    else:
+        warn("less than 2 GiB free: the case where fallocate takes space and fails is skipped")
+    part.unlink()
+
+    # Room is not the problem: the same file system without fallocate still serves a download that fits.
+    mkfile("space_ok.bin", 3 << 20)
+    core = fresh_core(preload=str(shim), env=shim_env({"FLUXSHIM_FALLOCATE": "unsupported"}))
+    c = core.connect()
+    site = Site(SRV)
+    dl, res, dest = fetch(c, site, "/space_ok.bin", segments=4)
+    verify("no fallocate, room enough: the download completes with the right bytes", c, dl, res, dest, "space_ok.bin")
+    expect(dest.stat().st_size == 3 << 20, "no fallocate, room enough: the file has its full size", dest.stat().st_size)
+    c.close()
+    core.stop()
+    site.stop()
+
+    # Sizing the file fails for another reason: too large for the file system (here RLIMIT_FSIZE, SIGXFSZ ignored).
+    def limits():
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (300 * 1024, 300 * 1024))
+    mkfile("disk.bin", 1 << 20)
+    core = fresh_core(preload=str(shim), env=shim_env({"FLUXSHIM_FALLOCATE": "unsupported"}), preexec=limits)
+    c = core.connect()
+    site = Site(SRV)
+    dl, res, dest = fetch(c, site, "/disk.bin", segments=2, timeout=30)
+    expect(res and res[0] == "error" and res[1]["code"] == ERR["DISK"], "no fallocate, a size limit: DISK error", res)
+    expect(res and "too large for this file system" in res[1].get("msg", ""),
+           "... and the message says the file is too large, as it does when fallocate reports it", res)
+    expect(not dest.exists(), "... and nothing is left at the destination", leftovers(dest))
+    c.close()
+    core.stop()
+    site.stop()
+
+
+# ═══ Limit on running downloads ═══════════════════════════════════════════════
+def test_download_limit():
+    info("Limit on running downloads (--max-downloads): the one past the limit is refused, and nothing else changes")
+
+    # The switch: bad values are refused up front, and --help says what it does.
+    core = Core()
+    for bad in ("0", "4097", "-1", "abc", ""):
+        r = subprocess.run([core.binary, "--max-downloads", bad], capture_output=True, timeout=10)
+        expect(r.returncode == 2 and b"max-downloads" in r.stderr, f"--max-downloads {bad!r} is rejected (exit code {r.returncode})")
+    r = subprocess.run([core.binary, "--max-downloads"], capture_output=True, timeout=10)
+    expect(r.returncode == 2 and b"max-downloads" in r.stderr, f"--max-downloads without a value is rejected (exit code {r.returncode})")
+    help_text = subprocess.run([core.binary, "--help"], capture_output=True, text=True).stdout
+    expect("--max-downloads" in help_text and "256" in help_text, "--help documents --max-downloads and its default")
+    shutil.rmtree(core.dir, ignore_errors=True)
+
+    mkfile("lim.bin", 2 << 20)
+    site = Site(SRV)
+    site.hold("/lim.bin", after=64 * 1024, chunk=32768)                # every download below stalls after 64 KiB
+    core = fresh_core(args=["--max-downloads", "3"])
+    c = core.connect()
+    try:
+        ids = [nid() for _ in range(3)]
+        dests = [outpath("lim") for _ in ids]
+        for k, (i, d) in enumerate(zip(ids, dests), 1):
+            expect(c.start_ok(i, site.url("/lim.bin"), d, segments=2), f"limit 3: download {k} is accepted")
+        for k, i in enumerate(ids, 1):
+            expect(c.wait_done(i, 32 * 1024, 20), f"limit 3: download {k} is moving data")
+        expect("download limit: 3 running at once" in core.log_text(), "the log says that a limit was set")
+
+        extra = nid()
+        typ, pl = c.start(extra, site.url("/lim.bin"), outpath("lim"), segments=2)
+        code, msg = parse_error(pl) if typ == RSP_ERROR else (None, "")
+        expect(typ == RSP_ERROR and code == ERR["INTERNAL"] and "too many downloads" in msg and "limit is 3" in msg,
+               "a fourth is refused with a message that names the limit", (typ, code, msg))
+        st = c.status(extra)
+        expect(isinstance(st, tuple) and st[0] == ERR["NOT_FOUND"], "...and it was not registered", st)
+        states = [c.status(i) for i in ids]
+        expect(all(isinstance(x, dict) and x["status"] in (ST["CONNECTING"], ST["DOWNLOADING"]) for x in states),
+               "...and the three go on running", states)
+        expect(core.alive(), "...and the core is fine")
+
+        # A paused download holds no worker, so it does not count.
+        expect(c.pause(ids[0]) is True, "pausing one is accepted")
+        st = c.wait_status(ids[0], ST["PAUSED"], 10)
+        expect(isinstance(st, dict) and st["status"] == ST["PAUSED"], "...and it is paused", st)
+        expect(c.start_ok(extra, site.url("/lim.bin"), outpath("lim"), segments=2), "with one paused, a fourth is accepted")
+
+        # Resuming it now would make a fourth running download.
+        r = c.resume(ids[0])
+        expect(isinstance(r, tuple) and r[0] == ERR["INTERNAL"] and "too many downloads" in r[1],
+               "resuming the paused one past the limit is refused", r)
+        st = c.status(ids[0])
+        expect(isinstance(st, dict) and st["status"] == ST["PAUSED"], "...and it stays paused", st)
+
+        # A START that is refused must not take anything away: the paused download's id is its own entry.
+        typ, pl = c.start(ids[0], site.url("/lim.bin"), dests[0], segments=2)
+        expect(typ == RSP_ERROR and "too many downloads" in parse_error(pl)[1],
+               "starting the paused download's id again, past the limit, is refused", (typ, parse_error(pl) if typ == RSP_ERROR else None))
+        st = c.status(ids[0])
+        expect(isinstance(st, dict) and st["status"] == ST["PAUSED"], "...and its paused entry is still there", st)
+
+        # A slot freed by a cancel is a slot.
+        expect(c.cancel(extra) is True, "cancelling a running download is accepted")
+        expect(c.resume(ids[0]) is True, "...and now the paused one can be resumed")
+        st = c.status(ids[0])
+        expect(isinstance(st, dict) and st["status"] in (ST["CONNECTING"], ST["DOWNLOADING"]), "...and it runs", st)
+    finally:
+        site.release.set()
+        c.close()
+        core.stop()
+        site.stop()
+
+    # Downloads that finished or failed hold no worker either: one at a time never reaches a limit of 1.
+    mkfile("lim_small.bin", 300_000)
+    site = Site(SRV)
+    core = fresh_core(args=["--max-downloads", "1"])
+    c = core.connect()
+    try:
+        for k in range(1, 4):
+            dl, res, dest = fetch(c, site, "/lim_small.bin", segments=1)
+            verify(f"limit 1: download {k} of 3, one after another, completes", c, dl, res, dest, "lim_small.bin")
+        dl, res, dest = fetch(c, site, "/missing.bin", segments=1)
+        expect(res and res[0] == "error" and res[1]["code"] == ERR["NOT_FOUND"], "limit 1: a download that fails (404) is reported", res)
+        dl, res, dest = fetch(c, site, "/lim_small.bin", segments=1)
+        verify("limit 1: ...and the next one after it completes", c, dl, res, dest, "lim_small.bin")
+    finally:
+        c.close()
+        core.stop()
+        site.stop()
+
+    # Without the switch the limit is high enough not to be noticed: twenty stalled downloads are all accepted.
+    site = Site(SRV)
+    site.hold("/lim.bin", after=64 * 1024, chunk=32768)
+    core = fresh_core()
+    c = core.connect()
+    try:
+        accepted = sum(1 for _ in range(20) if c.start_ok(nid(), site.url("/lim.bin"), outpath("lim"), segments=1))
+        expect(accepted == 20, f"default limit: twenty downloads at once are accepted ({accepted})")
+    finally:
+        site.release.set()
+        c.close()
+        core.stop()
+        site.stop()
+
+
+# ═══ Connection reuse ═════════════════════════════════════════════════════════
+def _wait_for(pred, timeout, step=0.1):
+    """pred() once it is true, or what it said last after `timeout` seconds."""
+    end = time.time() + timeout
+    v = pred()
+    while not v and time.time() < end:
+        time.sleep(step)
+        v = pred()
+    return v
+
+
+def _said_close(site):
+    return [r for r in site.requests(method="GET") if (r[9] or "").lower() == "close"]
+
+
+def test_connection_reuse():
+    info("Connection reuse: an idle connection is kept for the next request, and is never trusted blindly")
+
+    # The switch.
+    core = Core()
+    for bad in ("121", "-1", "abc", ""):
+        r = subprocess.run([core.binary, "--idle-timeout", bad], capture_output=True, timeout=10)
+        expect(r.returncode == 2 and b"idle-timeout" in r.stderr, f"--idle-timeout {bad!r} is rejected (exit code {r.returncode})")
+    r = subprocess.run([core.binary, "--idle-timeout"], capture_output=True, timeout=10)
+    expect(r.returncode == 2 and b"idle-timeout" in r.stderr, f"--idle-timeout without a value is rejected (exit code {r.returncode})")
+    for good in ("0", "10", "120"):
+        r = subprocess.run([core.binary, "--idle-timeout", good, "--version"], capture_output=True, timeout=10)
+        expect(r.returncode == 0, f"--idle-timeout {good} is accepted (exit code {r.returncode})")
+    help_text = subprocess.run([core.binary, "--help"], capture_output=True, text=True).stdout
+    expect("--idle-timeout" in help_text and "reuse" in help_text, "--help documents --idle-timeout")
+    shutil.rmtree(core.dir, ignore_errors=True)
+
+    # ── Within a download, and from one download to the next ──
+    mkfile("ka.bin", 16 << 20)
+    site = Site(SRV, keepalive=True)
+    other = Site(SRV, keepalive=True)
+    core = fresh_core(log_level=2)
+    c = core.connect()
+    try:
+        dl, res, dest = fetch(c, site, "/ka.bin", segments=8)
+        verify("keep-alive server, 16 MiB in 8 segments", c, dl, res, dest, "ka.bin")
+        expect(site.conn_count == 8, f"the probe's connection carries the first segment: 8 connections, not 9 ({site.conn_count})")
+        kept = core.site_sockets(site)
+        expect(kept == 8, f"...and all 8 are kept for the next request ({kept})")
+        expect(not _said_close(site), "...requests no longer say Connection: close", _said_close(site)[:2])
+
+        first = site.conn_count
+        dl, res, dest = fetch(c, site, "/ka.bin", segments=8)
+        verify("the same file again", c, dl, res, dest, "ka.bin")
+        expect(site.conn_count == first, f"...on the same 8 connections: none opened ({first} -> {site.conn_count})")
+        per = site.conn_requests()
+        expect(len(per) == 8 and min(per.values()) >= 2 and sum(per.values()) == 18,
+               "...each connection carried requests of both downloads", per)
+
+        # A connection is only ever used for the host and port it was made for.
+        dl, res, dest = fetch(c, other, "/ka.bin", segments=4)
+        verify("another server (another port)", c, dl, res, dest, "ka.bin")
+        expect(other.conn_count == 4 and site.conn_count == first,
+               f"...gets its own connections, and takes none of the first server's ({other.conn_count}, {site.conn_count})")
+        dl = nid()
+        dest = outpath()
+        c.start_ok(dl, site.url("/ka.bin", host="localhost"), dest, segments=4)
+        verify("the same server under another name", c, dl, c.wait_terminal(dl, 90), dest, "ka.bin")
+        expect(site.conn_count == first + 4, f"...is not served by connections made for the first name ({first} -> {site.conn_count})")
+        clean_conn("connection clean", c)
+        expect(not _wait_for(lambda: " — retry " in core.log_text(), 0.2), "no retry was spent on any of it")
+        rc = core.stop()                      # 16 connections are kept: each is closed, none is left for the exit to find (a leak makes a sanitizer build exit with 23)
+        expect(rc == 0, f"the core stops cleanly with its connections kept (exit code {rc})")
+    finally:
+        c.close()
+        core.stop()
+        site.stop()
+        other.stop()
+
+    # ── The server says close: nothing is kept ──
+    site = Site(SRV, keepalive=False)
+    core = fresh_core()
+    c = core.connect()
+    try:
+        for k in (1, 2):
+            dl, res, dest = fetch(c, site, "/ka.bin", segments=4)
+            verify(f"server that closes after every response, download {k}", c, dl, res, dest, "ka.bin")
+        expect(site.conn_count == 10, f"...every request has its own connection ({site.conn_count})")
+        expect(_wait_for(lambda: core.site_sockets(site) == 0, 2), f"...and the core holds none ({core.site_sockets(site)})")
+    finally:
+        c.close()
+        core.stop()
+        site.stop()
+
+    # ── Reuse switched off ──
+    site = Site(SRV, keepalive=True)
+    core = fresh_core(args=["--idle-timeout", "0"])
+    c = core.connect()
+    try:
+        for k in (1, 2):
+            dl, res, dest = fetch(c, site, "/ka.bin", segments=4)
+            verify(f"--idle-timeout 0, download {k}", c, dl, res, dest, "ka.bin")
+        gets = site.requests(method="GET")
+        expect(gets and len(_said_close(site)) == len(gets), f"...every request says Connection: close ({len(_said_close(site))} of {len(gets)})")
+        expect(site.conn_count == 10, f"...and each has its own connection ({site.conn_count})")
+        expect(_wait_for(lambda: core.site_sockets(site) == 0, 2), f"...and none is kept ({core.site_sockets(site)})")
+    finally:
+        c.close()
+        core.stop()
+        site.stop()
+
+    # ── An idle connection is closed after its time ──
+    site = Site(SRV, keepalive=True)
+    core = fresh_core(args=["--idle-timeout", "1"])
+    c = core.connect()
+    try:
+        dl, res, dest = fetch(c, site, "/ka.bin", segments=4)
+        verify("--idle-timeout 1: a download", c, dl, res, dest, "ka.bin")
+        expect(core.site_sockets(site) == 4, f"...its 4 connections are kept ({core.site_sockets(site)})")
+        t0 = time.time()
+        gone = _wait_for(lambda: core.site_sockets(site) == 0, 6)
+        expect(gone and time.time() - t0 < 4.5, f"...and closed once they have been idle for a second ({time.time() - t0:.1f} s)")
+        dl, res, dest = fetch(c, site, "/ka.bin", segments=4)
+        verify("...the next download starts afresh", c, dl, res, dest, "ka.bin")
+        expect(site.conn_count == 8, f"...with 4 new connections ({site.conn_count})")
+    finally:
+        c.close()
+        core.stop()
+        site.stop()
+
+    # ── What the server says about its own patience ──
+    for hint, label, kept_for in (("timeout=2, max=100", "Keep-Alive: timeout=2", 3.5),
+                                  ("timeout=1", "Keep-Alive: timeout=1", 0.0),
+                                  ("timeout=30, max=0", "Keep-Alive: max=0", 0.0)):
+        site = Site(SRV, keepalive=True, ka_hint=hint)
+        core = fresh_core()                                     # the default is 10 s
+        c = core.connect()
+        try:
+            dl, res, dest = fetch(c, site, "/ka.bin", segments=4)
+            verify(f"server says {label}: a download", c, dl, res, dest, "ka.bin")
+            if kept_for:
+                expect(core.site_sockets(site) == 4, f"...its connections are kept ({core.site_sockets(site)})")
+                t0 = time.time()
+                gone = _wait_for(lambda: core.site_sockets(site) == 0, 8)
+                expect(gone and time.time() - t0 < kept_for, f"...but only for as long as the server will have them: closed after {time.time() - t0:.1f} s, not 10")
+            else:
+                expect(_wait_for(lambda: core.site_sockets(site) == 0, 1.5), f"...a connection the server is about to close is not kept ({core.site_sockets(site)})")
+        finally:
+            c.close()
+            core.stop()
+            site.stop()
+
+    # ── The server closed the idle connections: the core notices before it uses them ──
+    site = Site(SRV, keepalive=True, idle_timeout=0.5)
+    core = fresh_core(log_level=2)
+    c = core.connect()
+    try:
+        dl, res, dest = fetch(c, site, "/ka.bin", segments=4)
+        verify("server with a short idle timeout: a download", c, dl, res, dest, "ka.bin")
+        time.sleep(1.6)
+        dl, res, dest = fetch(c, site, "/ka.bin", segments=4)
+        verify("...and another after the server has closed the idle connections", c, dl, res, dest, "ka.bin")
+        expect(site.conn_count == 8, f"...runs on 4 new connections: the dead ones were not used ({site.conn_count})")
+        expect(" — retry " not in core.log_text() and "had closed the idle connection" not in core.log_text(),
+               "...and nothing had to be retried: they were seen to be dead, not tried", core.log_text()[-600:])
+    finally:
+        c.close()
+        core.stop()
+        site.stop()
+
+    # ── ...and when it closes one in the moment after the look: the request is repeated at once, for free ──
+    lib = build_shim("shim_peek")
+    if lib is None:
+        warn("no C compiler: skipping the dead-connection race")
+    else:
+        site = Site(SRV, keepalive=True, idle_timeout=0.5)
+        core = fresh_core(log_level=2, preload=str(lib), env=shim_env({"FLUXSHIM_PEEK": "quiet"}))
+        c = core.connect()
+        try:
+            dl, res, dest = fetch(c, site, "/ka.bin", segments=4)
+            verify("race: a download", c, dl, res, dest, "ka.bin")
+            time.sleep(1.6)
+            t0 = time.time()
+            dl, res, dest = fetch(c, site, "/ka.bin", segments=4)
+            took = time.time() - t0
+            verify("...and another over idle connections the server has closed (the core is told they are fine)", c, dl, res, dest, "ka.bin")
+            log = core.log_text()
+            expect(log.count("had closed the idle connection") >= 2,
+                   f"...each dead connection is found out on use and replaced ({log.count('had closed the idle connection')})", log[-800:])
+            expect(" — retry " not in log, "...without spending a retry or waiting for a back-off", log[-800:])
+            expect(took < 8, f"...in no time at all ({took:.1f} s)")
+            expect(site.conn_count >= 5, f"...on new connections ({site.conn_count})")
+        finally:
+            c.close()
+            core.stop()
+            site.stop()
+
+    # ── Chunked bodies ──
+    mkfile("ka_ch.bin", 8 << 20)
+    site = Site(SRV, keepalive=True)
+    site.set("/ka_ch.bin", chunked=True)
+    core = fresh_core()
+    c = core.connect()
+    try:
+        dl, res, dest = fetch(c, site, "/ka_ch.bin", segments=4)
+        verify("chunked, keep-alive: a download", c, dl, res, dest, "ka_ch.bin")
+        kept = _wait_for(lambda: core.site_sockets(site) >= 3, 1)
+        expect(kept, f"...a connection whose chunked body ended at its last chunk is kept ({core.site_sockets(site)})")
+        before = site.conn_count
+        dl, res, dest = fetch(c, site, "/ka_ch.bin", segments=4)
+        verify("...and a second download", c, dl, res, dest, "ka_ch.bin")
+        expect(site.conn_count - before <= 1, f"...mostly on the same connections ({before} -> {site.conn_count})")
+    finally:
+        c.close()
+        core.stop()
+        site.stop()
+
+    # ── A server that sends more than it said: that connection serves nothing again ──
+    mkfile("ka_small.bin", 2 << 20)
+    site = Site(SRV, keepalive=True, chunk=4096, trailing=b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+    core = fresh_core()
+    c = core.connect()
+    try:
+        for k in (1, 2):
+            dl, res, dest = fetch(c, site, "/ka_small.bin", segments=4)
+            verify(f"bytes after the body, download {k}", c, dl, res, dest, "ka_small.bin")
+        per = site.conn_requests()
+        expect(per and max(per.values()) == 1, "...no connection with unread bytes on it was used again", per)
+    finally:
+        c.close()
+        core.stop()
+        site.stop()
+
+    # ── Redirects: a hop to the same server goes over the same connection ──
+    mkfile("ka4.bin", 4 << 20)
+    site = Site(SRV, keepalive=True)
+    site.set("/ka_redir.bin", redirect=(302, "/ka4.bin"))
+    core = fresh_core()
+    c = core.connect()
+    try:
+        dl, res, dest = fetch(c, site, "/ka_redir.bin", segments=4)
+        verify("a redirect to the same server, then 4 segments", c, dl, res, dest, "ka4.bin")
+        expect(site.conn_count == 4, f"...the redirect, the probe and the first segment share one connection: 4 in all, not 6 ({site.conn_count})")
+    finally:
+        c.close()
+        core.stop()
+        site.stop()
+
+    # ── A server that starts saying no: connections kept for it are let go ──
+    site = Site(SRV, keepalive=True)
+    core = fresh_core(log_level=2)
+    c = core.connect()
+    try:
+        dl, res, dest = fetch(c, site, "/ka.bin", segments=8)
+        verify("rate limit: a download that leaves 8 connections idle", c, dl, res, dest, "ka.bin")
+        expect(core.site_sockets(site) == 8, f"...8 are kept ({core.site_sockets(site)})")
+        site.set("/ka.bin", status=(429, 2), status_after=1, status_times=2)       # the probe is let through, two requests refused
+        dl = nid()
+        dest = outpath()
+        c.start_ok(dl, site.url("/ka.bin"), dest, segments=2)
+        refused = _wait_for(lambda: len([r for r in site.requests("/ka.bin", "GET") if r[3] == 429]) >= 2, 10)
+        expect(refused, "...a new download is refused twice")
+        left = _wait_for(lambda: core.site_sockets(site) == 0, 1.5)
+        expect(left, f"...and the server is no longer left holding the idle ones ({core.site_sockets(site)})")
+        verify("...which finishes once the server has had its rest", c, dl, c.wait_terminal(dl, 60), dest, "ka.bin")
+        expect(_wait_for(lambda: core.site_sockets(site) == 0, 2),
+               f"...and keeps nothing: a server that is rationing connections has no use for idle ones ({core.site_sockets(site)})")
+        site.set("/ka_redir.bin", redirect=(302, site.url("/ka.bin")))
+        before = site.conn_count
+        dl, res, dest = fetch(c, site, "/ka_redir.bin", segments=1)
+        verify("...a download sent on to another path of that server", c, dl, res, dest, "ka.bin")
+        used = site.conn_count - before
+        expect(used >= 3, f"...opens a connection for each step, the probe's too: none is kept for a server that is rationing ({used})")
+    finally:
+        c.close()
+        core.stop()
+        site.stop()
+
+    # ── A probe that is told to come back later leaves no connection to that server open while it waits ──
+    mkfile("ka_wait.bin", 1 << 20)
+    site = Site(SRV, keepalive=True)
+    site.set("/ka_wait.bin", script=[(429, 3)])
+    core = fresh_core()
+    c = core.connect()
+    try:
+        dl, res, dest = fetch(c, site, "/ka.bin", segments=4)
+        verify("a download that leaves 4 connections kept", c, dl, res, dest, "ka.bin")
+        expect(_wait_for(lambda: core.site_sockets(site) >= 3, 2), f"...(kept: {core.site_sockets(site)})")
+        dl, dest = nid(), outpath()
+        c.start_ok(dl, site.url("/ka_wait.bin"), dest, segments=1)
+        expect(_wait_for(lambda: len(site.requests("/ka_wait.bin")) >= 1, 5), "...the next download's probe is told to come back in 3 s")
+        expect(_wait_for(lambda: core.site_sockets(site) == 0, 1.5),
+               f"...and while it waits not one connection to that server is open, the idle ones included ({core.site_sockets(site)})")
+        verify("...and it goes on when the 3 s are over", c, dl, c.wait_terminal(dl, 60), dest, "ka_wait.bin")
+    finally:
+        c.close()
+        core.stop()
+        site.stop()
+
+    # ── A server that refuses the Range header gets one plain request, over the connection that has just answered ──
+    mkfile("ka_one.bin", 1 << 20)
+    site = Site(SRV, keepalive=True)
+    site.set("/ka_one.bin", script=[(405, None)])
+    core = fresh_core()
+    c = core.connect()
+    try:
+        dl, res, dest = fetch(c, site, "/ka_one.bin", segments=1)
+        verify("a server that answers the ranged request with 405", c, dl, res, dest, "ka_one.bin")
+        expect(site.conn_count == 1, f"...is asked again over the same connection ({site.conn_count})")
+    finally:
+        c.close()
+        core.stop()
+        site.stop()
+
+    # ── A kept connection that breaks before the server has said a word is repeated at once, for free ──
+    # ...a new one that breaks, or a kept one that breaks once the answer has begun, is the server's doing and spends a retry.
+    for label, script, free, spent in (
+            ("closed at the request, and the new connection is closed too", [None, ("drop",), ("drop",)], 1, 1),
+            ("cut off in the middle of the head of the answer", [None, ("cut", 20)], 0, 1)):
+        site = Site(SRV, keepalive=True)
+        site.set("/ka_one.bin", script=script)
+        core = fresh_core(log_level=2)
+        c = core.connect()
+        try:
+            dl, res, dest = fetch(c, site, "/ka_one.bin", segments=1)
+            verify(f"kept connection {label}", c, dl, res, dest, "ka_one.bin")
+            log = core.log_text()
+            got = (log.count("had closed the idle connection"), log.count(" — retry "))
+            expect(got == (free, spent), f"...{got[0]} free repeat(s) and {got[1]} retry(ies): {free} and {spent} expected", log[-700:])
+        finally:
+            c.close()
+            core.stop()
+            site.stop()
+
+    # ── One dead connection found is no reason to try the rest of the pool ──
+    lib = build_shim("shim_peek")
+    if lib is None:
+        warn("no C compiler: skipping the check that one dead connection is not followed by the next")
+    else:
+        site = Site(SRV, keepalive=True, idle_timeout=0.5)
+        core = fresh_core(log_level=2, preload=str(lib), env=shim_env({"FLUXSHIM_PEEK": "quiet"}))
+        c = core.connect()
+        try:
+            dl, res, dest = fetch(c, site, "/ka.bin", segments=8)
+            verify("8 connections kept, all of them closed by the server (the core is told they are fine)", c, dl, res, dest, "ka.bin")
+            time.sleep(1.6)
+            dl, res, dest = fetch(c, site, "/ka.bin", segments=2)
+            verify("...a download of 2 segments over them", c, dl, res, dest, "ka.bin")
+            found = core.log_text().count("had closed the idle connection")
+            expect(found <= 3, f"...the probe and each segment find one dead connection and go to a new one, not on to the next dead one ({found})")
+        finally:
+            c.close()
+            core.stop()
+            site.stop()
+
+    # ── An idle connection holds none of the server's allowance of connections ──
+    mkfile("ka_tiny.bin", 4096)
+    site = Site(SRV, keepalive=True)
+    core = fresh_core()
+    c = core.connect()
+    try:
+        failed = None
+        for n in range(1, 161):                         # a host may have 128 connections (HOSTGATE_OPEN): more downloads than that
+            dl, res, dest = fetch(c, site, "/ka_tiny.bin", segments=1, timeout=20)
+            if not completed(res):
+                failed = (n, res)
+                break
+        expect(failed is None, "160 downloads in a row from one server, each leaving its connection kept: all complete", failed)
+        expect(site.conn_count <= 2, f"...on one connection, handed on from each download to the next ({site.conn_count})")
+    finally:
+        c.close()
+        core.stop()
+        site.stop()
+
+    # ── A connection that has been given back leaves the download's event loop for good ──
+    mkfile("ka_two.bin", 2 << 20)
+    site = Site(SRV, keepalive=True, idle_timeout=0.3)
+    site.release.clear()
+    site.set("/ka_two.bin", script=[None, None, ("hold", 64 * 1024)])     # of the two segments, one is held back
+    core = fresh_core()
+    c = core.connect()
+    try:
+        dl, dest = nid(), outpath()
+        c.start_ok(dl, site.url("/ka_two.bin"), dest, segments=2)
+        started = _wait_for(lambda: len(site.requests("/ka_two.bin", "GET")) >= 3, 10)
+        expect(started, "a download of 2 segments: one finishes and its connection is kept, the other is held")
+        time.sleep(0.8)                                 # the server closes the kept connection after 0.3 s
+        cpu0 = core.cpu_seconds()
+        time.sleep(1.5)
+        spent = core.cpu_seconds() - cpu0
+        expect(spent < 0.4, f"...the server closing it leaves the download's loop idle ({spent:.2f} s of CPU in 1.5 s)")
+        site.release.set()
+        verify("...and the download finishes", c, dl, c.wait_terminal(dl, 60), dest, "ka_two.bin")
+    finally:
+        c.close()
+        core.stop()
+        site.stop()
+
+    # ── A server whose answer says one thing and frames another is not trusted with a second request ──
+    for label, opts, segments, kept in (
+            ("announces more in Content-Length than its Content-Range covers", dict(pad=16, late=0.2), 2, 0),
+            ("sends more than it was asked for", dict(overshoot=4096, late=0.2), 2, 1),
+            ("ends a chunked body a moment after its last data", dict(chunked=True, late=0.2), 2, 0)):
+        site = Site(SRV, keepalive=True, **opts)
+        core = fresh_core()
+        c = core.connect()
+        try:
+            dl, res, dest = fetch(c, site, "/ka_one.bin", segments=segments)
+            verify(f"server that {label}", c, dl, res, dest, "ka_one.bin")
+            time.sleep(0.5)                             # the bytes it sent late have come
+            expect(_wait_for(lambda: core.site_sockets(site) == kept, 1.5),
+                   f"...{kept} connection(s) kept, none that has more to come ({core.site_sockets(site)})")
+        finally:
+            c.close()
+            core.stop()
+            site.stop()
+
+
+# ═══ Sandbox ══════════════════════════════════════════════════════════════════
+def _thread_states(pid):
+    """{tid: {"Seccomp": n, "NoNewPrivs": n}} for every thread of a running process."""
+    states = {}
+    for tid in os.listdir(f"/proc/{pid}/task"):
+        try:
+            fields = {}
+            for line in Path(f"/proc/{pid}/task/{tid}/status").read_text().splitlines():
+                key, _, val = line.partition(":")
+                if key in ("Seccomp", "NoNewPrivs"):
+                    fields[key] = int(val.strip())
+            states[int(tid)] = fields
+        except (OSError, ValueError):
+            pass                                        # the thread ended while we looked
+    return states
+
+
+def test_sandbox():
+    info("Sandbox: no new privileges and the system call filter, in the binary that ships")
+    help_text = subprocess.run([CORE.binary, "--help"], capture_output=True, text=True).stdout
+    expect("--no-seccomp" in help_text and "FLUXDM_NO_SECCOMP" in help_text, "--help documents --no-seccomp and its variable")
+
+    # A probe preloaded into the core that makes calls a sandboxed core must not be able to make, from a worker thread.
+    shim = build_shim("shim_probe")
+    built = shim is not None
+    if not built:
+        warn("no C compiler: the probe that calls exec, unshare and socket from the core's own threads is skipped")
+
+    size = 4 << 20
+    mkfile("sb.bin", size)
+
+    def variant(label, filtered, args=(), env=None):
+        site = Site(SRV)
+        site.hold("/sb.bin", after=128 * 1024, chunk=32768)
+        probe_out = ROOT / f"probe_{nid()}.txt"
+        e = shim_env({"FLUXSHIM_OUT": str(probe_out), **(env or {})})
+        core = fresh_core(args=list(args), env=e, preload=str(shim) if built else None)
+        try:
+            if filtered and re.search(r"cannot install the system call filter|no system call filter", core.log_text()):
+                warn(f"{label}: this kernel or architecture does not take the filter; skipped")
+                return
+            c = core.connect()
+            dl, dest = nid(), outpath()
+            expect(c.start_ok(dl, site.url("/sb.bin"), dest, segments=4), f"{label}: a download starts")
+            expect(c.wait_done(dl, 256 * 1024, 20), f"{label}: it is in flight, so worker threads exist")
+
+            states = _thread_states(core.pid)
+            want = 2 if filtered else 0
+            expect(len(states) >= 2, f"{label}: the core has its main thread and workers ({len(states)} threads)")
+            expect(all(s.get("Seccomp") == want for s in states.values()),
+                   f"{label}: every thread has Seccomp: {want}", states)
+            expect(all(s.get("NoNewPrivs") == 1 for s in states.values()),
+                   f"{label}: every thread has NoNewPrivs: 1, filter or not", states)
+            log = core.log_text()
+            if filtered:
+                expect(re.search(r"sandbox: no new privileges; \d+ system calls refused", log),
+                       f"{label}: the log says what was applied", log[-400:])
+            else:
+                expect("system call filter off" in log, f"{label}: the log says the filter is off", log[-400:])
+
+            site.release.set()
+            res = c.wait_terminal(dl, 60)
+            verify(f"{label}: the download completes with the right bytes", c, dl, res, dest, "sb.bin")
+
+            if built:
+                lines = probe_out.read_text().splitlines() if probe_out.exists() else []
+                if expect(lines, f"{label}: the probe ran inside the core", lines):
+                    f = dict(kv.split("=") for kv in lines[0].split())
+                    expect(f["pid"] != f["tid"], f"{label}: ... in a worker thread, not the main one", lines[0])
+                    got = (int(f["execve"]), int(f["unshare"]), int(f["socket"]))
+                    if filtered:
+                        expect(got == (errno.EPERM,) * 3,
+                               f"{label}: execve, unshare and a raw-family socket are refused with EPERM", lines[0])
+                    else:
+                        expect(got[0] == errno.EFAULT and got[1] == errno.EINVAL and got[2] != errno.EPERM,
+                               f"{label}: ... and without it the kernel answers for itself", lines[0])
+            expect(core.alive(), f"{label}: the core is still running")
+            c.close()
+        finally:
+            core.stop()
+            site.stop()
+
+    variant("filter on by default", True)
+    variant("--no-seccomp", False, args=["--no-seccomp"])
+    variant("FLUXDM_NO_SECCOMP=1", False, env={"FLUXDM_NO_SECCOMP": "1"})
+    variant("FLUXDM_NO_SECCOMP=0 leaves it on", True, env={"FLUXDM_NO_SECCOMP": "0"})
+    variant("FLUXDM_NO_SECCOMP empty leaves it on", True, env={"FLUXDM_NO_SECCOMP": ""})
+
+
 # ═══ Control: pause / resume / cancel / limits ════════════════════════════════
 def test_pause_resume():
     info("Pause / resume (deterministic: the server stalls every connection until released)")
@@ -1068,6 +1900,17 @@ def test_duplicates_and_ids():
     expect(typ == RSP_ERROR, "START with the id of a live download is rejected")
     typ, pl = c.start(nid(), site.url("/dup.bin"), dest)
     expect(typ == RSP_ERROR, "START onto the destination of a live download is rejected")
+
+    # A START that is refused takes nothing away: the paused download whose id it names stays in the registry.
+    other = nid()
+    c.start_ok(other, site.url("/dup.bin"), outpath(), segments=2)
+    c.wait_done(other, 64 * 1024, 20)
+    expect(c.pause(other) is True, "a second download is paused")
+    typ, pl = c.start(other, site.url("/dup.bin"), dest)
+    expect(typ == RSP_ERROR, "its id started again onto the destination of a live download is rejected")
+    st = c.status(other)
+    expect(isinstance(st, dict) and st["status"] == ST["PAUSED"], "...and the refused START leaves its paused entry where it was", st)
+    expect(c.cancel(other) is True, "cleanup of the second download")
     expect(c.cancel(dl) is True, "cleanup")
     site.release.set()
     site.set("/dup.bin")
@@ -1254,6 +2097,9 @@ def test_concurrent_downloads():
     for kind, dl, *_ in job:
         c.cancel(dl)
     time.sleep(2.5)
+    # Connections the core keeps for the next request (FLUXTEST_KEEPALIVE=1) are not a leak, but they must go once
+    # they have been idle for --idle-timeout (10 s here) and the reaper has come round: wait for that, no longer.
+    _wait_for(lambda: CORE.fd_count() <= fd_before + 2, 13)
     fd_after, thr_after = CORE.fd_count(), CORE.thread_count()
     expect(fd_after <= fd_before + 2, f"no fd leak (before {fd_before}, after {fd_after})")
     expect(thr_after <= thr_before + 1, f"worker threads all joined (before {thr_before}, after {thr_after})")
@@ -1514,6 +2360,35 @@ def test_https():
     dl, res, dest = fetch(c, site, "/tls_ch.bin", segments=4)
     verify("TLS + chunked single stream", c, dl, res, dest, "tls_ch.bin")
 
+    # Reuse over TLS: the connections of the first download carry the second, and cost no handshake.
+    reuse_site = Site(SRV, tls=(cert, key), keepalive=True)
+    mkfile("tls_reuse.bin", 8 << 20)
+    for k in (1, 2):
+        dl, res, dest = fetch(c, reuse_site, "/tls_reuse.bin", segments=4)
+        verify(f"TLS + keep-alive, download {k} of 2 from one server", c, dl, res, dest, "tls_reuse.bin")
+    expect(reuse_site.conn_count == 4, f"...the second needs no new connection: 4 in all ({reuse_site.conn_count})")
+    reuse_site.stop()
+
+    # A TLS server that closes its idle connections: the dead ones are seen to be dead before they are used. The socket of
+    # a TLS connection holds records that are not data (TLS 1.3 session tickets), so the TLS layer is asked, not a raw peek.
+    idle_core = fresh_core(env={"SSL_CERT_FILE": str(bundle)}, log_level=2)
+    ic = idle_core.connect()
+    idle_site = Site(SRV, tls=(cert, key), keepalive=True, idle_timeout=0.5)
+    try:
+        dl, res, dest = fetch(ic, idle_site, "/tls_reuse.bin", segments=4)
+        verify("TLS server that closes idle connections, download 1", ic, dl, res, dest, "tls_reuse.bin")
+        time.sleep(1.6)
+        dl, res, dest = fetch(ic, idle_site, "/tls_reuse.bin", segments=4)
+        verify("...and download 2, after it has closed them", ic, dl, res, dest, "tls_reuse.bin")
+        expect(idle_site.conn_count == 8, f"...runs on 4 new connections: the dead ones were not used ({idle_site.conn_count})")
+        log = idle_core.log_text()
+        expect("had closed the idle connection" not in log and " — retry " not in log,
+               "...and nothing had to be retried: they were seen to be dead, not tried")
+    finally:
+        ic.close()
+        idle_core.stop()
+        idle_site.stop()
+
     r_site = Site(SRV, tls=(rogue[1], rogue[2]))
     dl, res, dest = fetch(c, r_site, "/tls.bin", segments=4, timeout=60)
     expect(res and res[0] == "error" and res[1]["code"] == ERR["TLS"],
@@ -1569,8 +2444,9 @@ def test_throughput():
 # ═══ Main ═════════════════════════════════════════════════════════════════════
 TESTS = [
     test_identity, test_sizes_and_segments, test_empty_file, test_server_flavours, test_url_forms, test_redirects,
-    test_basic_auth, test_checksums, test_failure_paths, test_retry_policies, test_retry_budget, test_rate_limits,
-    test_rate_limit_patience, test_rate_limit_queue, test_disk_errors,
+    test_content_range_lies, test_basic_auth, test_checksums, test_failure_paths, test_retry_policies, test_retry_budget, test_rate_limits,
+    test_rate_limit_patience, test_rate_limit_queue, test_disk_errors, test_disk_space, test_download_limit,
+    test_connection_reuse, test_sandbox,
     test_pause_resume, test_pause_resume_storm, test_cancel_cleanup, test_interruptible_probe,
     test_bandwidth_limits, test_duplicates_and_ids, test_resume_after_shutdown, test_resume_after_sigterm,
     test_resume_after_sigkill, test_resume_validation, test_resume_credentials, test_second_instance, test_concurrent_downloads,
@@ -1595,7 +2471,15 @@ def main():
     def finish():
         time.sleep(2.0)
         expect(CORE.alive(), "core survived the whole suite")
-        fd1, th1 = CORE.fd_count(), CORE.thread_count()
+        # Connections kept for reuse are let go once they have been idle for a while (10 s, and the reaper looks once a
+        # second): give them the time before counting.
+        fd1 = CORE.fd_count()
+        for _ in range(30):
+            if fd1 <= fd0 + 3:
+                break
+            time.sleep(0.5)
+            fd1 = CORE.fd_count()
+        th1 = CORE.thread_count()
         expect(fd1 <= fd0 + 3, f"no descriptor leak over the whole suite ({fd0} -> {fd1})")
         expect(th1 <= th0 + 1, f"no thread leak over the whole suite ({th0} -> {th1})")
         rc = CORE.stop()

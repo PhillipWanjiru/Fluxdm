@@ -30,6 +30,11 @@ follows dependencies and what hurts most, and it changes when something is learn
       retry and remove, real speeds, a Scheduler, the global speed limit and the daemon's health; the
       Electron shell serves the page as `app://-/` under a Content-Security-Policy
       ([ARCHITECTURE.md](ARCHITECTURE.md#4-the-desktop-ui))
+- [x] Core: connections are kept for the next request (`--idle-timeout`), absolute redirect targets are cleaned and
+      a `Content-Range` that cannot be true is refused, the binary is built hardened and checked in CI, the core
+      sets `no_new_privs` and refuses the system calls it never makes, a limit on running downloads
+      (`--max-downloads`), and a file that cannot fit is refused before the disk is asked
+      ([SECURITY.md](../SECURITY.md))
 
 **Prototypes, not wired in yet:** the Manifest V3 extension and the C++ engine layer.
 
@@ -99,17 +104,20 @@ In rough order. Each item says what it depends on, so the order is not arbitrary
 ## Later
 
 - **Dynamic segment rebalancing.** When a segment finishes early, split the largest remaining range
-  instead of leaving a connection idle. This is what the engine layer's `SegmentManager` and
-  `AdaptiveTuner` are for; integrating them is the biggest remaining throughput win on uneven
-  connections.
-- **Connection reuse and TLS session resumption.** Requests currently use `Connection: close`, so every
-  retry pays a new TCP and TLS handshake. The connection pool code exists; it is not used.
+  instead of leaving a connection idle. The engine layer's `SegmentManager` and `AdaptiveTuner` were written for
+  this; they are integrated only if the benchmark shows a gap that they close, and otherwise the core gets the
+  rule itself.
+- **TLS session resumption.** Idle connections are kept for the next request (`--idle-timeout`), but a new
+  connection to a server that was talked to a minute ago still pays a full handshake, and a download with 8 or 64
+  segments pays it once per segment. Caching the session per server (`SSL_get1_session`, `SSL_set_session`)
+  shortens those; it is worth doing only if the benchmark shows the handshakes in the total.
 - **Proxy support.** `http_proxy` / `https_proxy` environment variables and `CONNECT`.
 - **Packaging.** A `systemd --user` unit, a `.deb`, and release artifacts built by CI.
 - **Persistent host knowledge.** Remember what each host tolerates across restarts, so the first
   download after a restart does not have to rediscover a connection limit.
-- **BitTorrent.** The engine layer has the building blocks (bencode, metadata, magnet links, peer
-  discovery, SHA-1); a working client is a separate, large piece of work.
+- **BitTorrent.** Out of scope for 1.0 (decided). The engine layer has the building blocks (bencode, metadata,
+  magnet links, peer discovery, SHA-1) and is frozen: it is not built into the core, the daemon or any package.
+  A working client is a separate, large piece of work. FTP and QUIC are not planned.
 
 ## Before 1.0: the audit
 
@@ -133,8 +141,11 @@ Candidates found so far: a list to start from, not the audit.
 
 *UI and shell*
 
-- Unused code: `components/Sidebar/CategoryList.jsx`, `electron/tray.js`, and three API wrappers that only the
-  tests call: `getOne` and `setLimit` in `api/downloads.js`, `getStats` in `api/stats.js`.
+- Categories (decided: implement): `components/Sidebar/CategoryList.jsx` renders an empty `div` today. Build the
+  feature across the SQL, the daemon and the UI: a name, a default folder and a list of extensions, a download
+  filed by its extension unless a folder was chosen, and a sidebar list with counts that filters the downloads.
+- Unused code: `electron/tray.js`, and three API wrappers that only the tests call: `getOne` and `setLimit` in
+  `api/downloads.js`, `getStats` in `api/stats.js`.
 - One shared modal with a focus trap and focus return; the three dialogs repeat their overlay code and none
   returns focus to what opened it.
 - Electron 29 is no longer supported upstream, and the packaged app carries it (it is a development dependency, so
@@ -156,8 +167,9 @@ Candidates found so far: a list to start from, not the audit.
   place of the stand-ins the UI is tested against today.
 - The packaged app needs `chrome-sandbox` set up by hand on Ubuntu 24.04 and later ([README](../README.md#run-the-desktop-ui));
   a `.deb` should do it.
-- The packaged window keeps Electron's default menu, which includes Reload and Toggle Developer Tools. Set a
-  menu of our own (or none) and decide whether developer tools stay available in a packaged build.
+- The packaged window keeps Electron's default menu, which includes Reload and Toggle Developer Tools. Decided:
+  no developer tools at all in the packaged app. Set a menu of our own (or none), refuse `openDevTools`, and debug
+  the UI in an ordinary browser against the development server.
 
 *Daemon*
 
@@ -165,6 +177,25 @@ Candidates found so far: a list to start from, not the audit.
 - SockJS's credentialed `GET /ws/info` is answered from `app://-`: the built UI, run by hand in Electron against
   the real daemon, connects and stays connected. What the daemon answers from `http://localhost:3000`, the
   development server, is still unchecked; the UI's tests and the browser check use stand-ins.
+
+*Order of work*
+
+Each step is a branch stacked on the one before it, with its own pull request, so that every step can be read,
+tested and merged on its own.
+
+1. The core's protocol handling: redirect targets, `Content-Range`, the hardened build checked on the binary, and
+   connection reuse. *Done, on `feat/core-protocol`.*
+2. The shell and the UI: no developer tools, an error boundary, stale rows, the Appearance tab, categories,
+   accessibility, a folder picker, schedules that survive a daylight-saving change.
+3. The daemon: production defaults, Flyway, heartbeats, limits, a check that the IPC constants match the core's.
+4. The extension: every browser, the real hand-off with the API token, the rules of VIDEO_CAPTURE section 11.
+5. Install: build scripts, an installer that keeps the database on upgrade, a `systemd --user` unit, a `.deb`, a
+   clean-machine job in CI.
+6. The toolchain: a supported Electron, Vite, recharts 3, an advisories gate, an SBOM, pinned actions.
+7. CI gates, and the fuzz harnesses in the repository.
+8. Refactoring to the complexity budget.
+9. Capture in the browser, in the build order of VIDEO_CAPTURE.
+10. The benchmark against curl, wget and aria2, and optimisation only where its intervals call for it.
 
 ## Known limitations
 
@@ -174,14 +205,14 @@ Stated plainly, so nobody has to find them the hard way.
 |---|---|
 | Platform | Linux only. The core uses `epoll`, `eventfd` and `fallocate`. |
 | Protocols | HTTP/1.1 and HTTPS only: no FTP, SFTP, HTTP/2 or HTTP/3. |
-| Network | No proxy support; the core connects directly. Requests use `Connection: close`. |
+| Network | No proxy support; the core connects directly. Idle connections are kept for the next request (10 s by default, `--idle-timeout`); a new TLS connection still pays a full handshake (no session resumption). |
 | Requests | No cookies, custom headers or `Referer`; Basic authentication from URL userinfo only. |
 | Integrity | A file that changes in place without changing size during a single uninterrupted run is not detected (see "Validate on every segment"). A resume does validate. |
 | `Retry-After` | Only the delta-seconds form is understood (the HTTP-date form is ignored), capped at one hour. |
 | Rate limiting | Host knowledge is per process and in memory, per `host:port`; the table holds 64 hosts. |
 | Progress | Aggregate only; no per-segment breakdown over IPC, so the UI's segment bars show the overall progress in steps. |
 | API | One token for all clients, readable by every program that runs as you; keep the API on `127.0.0.1` ([SECURITY.md](../SECURITY.md#known-limitations)). |
-| Engine layer | Not linked into the core. |
+| Engine layer | A frozen prototype: not linked into the core and not shipped. BitTorrent is not part of 1.0. |
 | UI | Downloads go to a folder you type (no folder picker); scheduling needs a paused or failed download; the packaged app runs on Electron 29, which is out of support. |
 | Extension | A prototype. |
 | Video | None yet. Capture from the browser is designed ([VIDEO_CAPTURE.md](VIDEO_CAPTURE.md)) and not built; streams protected by DRM will not be captured. |

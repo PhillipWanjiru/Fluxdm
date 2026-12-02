@@ -4,6 +4,7 @@
 
 #include "socket_server.h"
 #include "sock_path.h"
+#include "../../include/connection.h"
 #include "../../include/errors.h"
 #include "../../include/util.h"
 #include <errno.h>
@@ -281,7 +282,7 @@ static void dispatch(flux_ipc_server_t *srv, flux_ipc_client_t *c,
 
     case FLUX_CMD_RESUME:
         if (!(dl = flux_registry_find(reg, id))) { reply_error(c, id, FLUX_WIRE_ERR_NOT_FOUND, "no such download"); break; }
-        if (flux_dl_resume(dl) < 0) reply_last_error(c, id); else reply_ok(c, id);
+        if (flux_dl_resume(reg, dl) < 0) reply_last_error(c, id); else reply_ok(c, id);
         break;
 
     case FLUX_CMD_CANCEL:
@@ -627,6 +628,7 @@ int flux_ipc_server_run(flux_ipc_server_t *srv) {
         uint64_t now = flux_now_ms();
         if (now - last_reap >= FLUX_IPC_REAP_MS) {
             flux_registry_reap(srv->registry, now);
+            flux_pool_reap(now);                 /* idle connections that have outlived their time */
             last_reap = now;
         }
     }

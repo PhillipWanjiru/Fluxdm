@@ -38,9 +38,30 @@ contain incompatible changes; they are listed under **Changed** or **Removed** a
   exists, how it was checked, what was fixed and what is left; the plan for the hardening, refactoring and
   optimisation pass that follows the last phase; seven decisions for the maintainer; and a register of 48 open
   items, each with a class and a size. The defects the audit fixed are listed under **Fixed**.
+- `fluxdm-core --max-downloads <n>`, 1 to 4096 (default 256): the most downloads that may be starting or running
+  at once. See **Security**.
+- **Connection reuse.** A connection whose response has been read to its very end is kept for the next request to
+  the same server (host name, port and scheme), by default for 10 seconds; `fluxdm-core --idle-timeout <seconds>`,
+  0 to 120, changes that, and `0` turns reuse off. The probe's connection now carries the first segment, a
+  redirect to the same server goes over the connection that is already open, and a second download from the same
+  site, or a segment's retry, starts without a new TCP connection and TLS handshake. The server's own
+  `Keep-Alive: timeout` and `max` are honoured, a connection is looked at before it is used (servers close idle
+  connections whenever they like), and one that turns out to be dead costs a repeat of the request on a new
+  connection, not a retry. At most 8 idle connections are kept per server and 64 in all, they hold no slot of the
+  host gate, and the ones kept for a server that answers `429` or `503` are closed. A connection is kept only when
+  the body was read to the end of its framing, so a response that says both `Transfer-Encoding: chunked` and
+  `Content-Length` (RFC 9112 section 6.3), a `206` whose `Content-Length` is not the span of its `Content-Range`, and
+  one with bytes after its end are never kept. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#24-http-and-tls). The
+  behaviour suite has a test for it of 96 checks (`tests/shim_peek.c` makes the race with a server's close happen on
+  demand), its HTTPS test (seven new checks) goes over a TLS server that keeps connections and one that closes them,
+  and the whole suite can be run with every test server keeping connections alive (`FLUXTEST_KEEPALIVE=1`); the C
+  unit suites gain 208 checks, for the pool (over real sockets and from several threads), the `Keep-Alive` header and
+  what a connection learns from a response head.
 
 ### Changed
 
+- Requests no longer say `Connection: close`, except with `--idle-timeout 0`: HTTP/1.1 keeps a connection unless
+  told otherwise, and the core now does.
 - **BREAKING:** requests to the REST API need the token and get `401` without it. STOMP clients send it as
   the `Authorization` header of the `CONNECT` frame. For `curl`:
   `-H "Authorization: Bearer $(cat ~/.fluxdm/api-token)"`. Any other client of the API, such as the browser
@@ -98,6 +119,14 @@ contain incompatible changes; they are listed under **Changed** or **Removed** a
   short, or an empty one, was read as "has the rest": an empty bitfield answered piece 0, and one with three
   entries answered piece 3 once pieces 0 to 2 were done. It now offers nothing past the bitfield's end. 21 new
   checks (149 to 170); 4 of them fail on the old code. (The engine is not linked into the product yet.)
+- **The engine's identity comes from the kernel's random bytes.** The peer ID came from a Mersenne Twister seeded
+  with the clock, so two engines started in the same second had the same peer ID, and the periodic announce made a
+  new one every 30 seconds, which a tracker sees as a new peer each time. The DHT node ID and the UDP tracker's
+  transaction IDs came from a generator seeded with 32 bits. All three now come from `getrandom`, the digits of the
+  peer ID are drawn without bias, the peer ID is made once, when the `PeerDiscovery` is, and kept (`peer_id()` and
+  `node_id()` read them), and when the kernel has no bytes to give the announce fails with a message and no ID is
+  made from anything guessable. `tests/test_engine.cpp` gained 10 checks (170 to 180); nine of ten deliberate
+  breakages are caught. (The engine is not linked into the product yet.)
 - **The browser extension no longer loses downloads.** It cancelled every download the browser started and handed it
   to nothing: its native-messaging host answered `ok` to every message, and nobody was listening to the extension's
   own announcement. It now offers each download to the host and cancels the browser's copy only when the host
@@ -110,6 +139,50 @@ contain incompatible changes; they are listed under **Changed** or **Removed** a
   `native_bridge.js` is gone. New: `tests/run_extension_tests.sh` (13 Node tests with a stand-in for the browser's
   API, 17 Python tests over real pipes) and an `extension` job in CI. The old script fails all 5 tests that can
   run against it, and the old host 13 of the 17.
+- **Redirect targets are cleaned whole.** A redirect to an absolute address was followed as the server wrote it,
+  dot segments included (`/a/./b/../c.bin`), so what the next server received depended on whether it resolved them;
+  only a relative target was cleaned. The core now removes the dot segments of every address it parses, the one
+  you give included. Redirects from `https` to `http` are still followed, as [SECURITY.md](SECURITY.md) says, and
+  credentials still go only to the same origin. Twelve unit checks and one behaviour check fail on the old core.
+- **A `Content-Range` that cannot be true is no longer believed.** `bytes 0-99/50` (a last byte past the complete
+  length) was accepted and the download was sized from it: a server that sent one to the probe made the core plan a
+  file of 50 bytes, then stop with "file size changed" when the plain request returned the whole file. A value like
+  that (RFC 9110 section 14.4 calls it invalid), a malformed one, and two fields that disagree now leave the
+  response claiming no range. The probe goes on as one plain stream and the download completes; a segment that is
+  sent one ends with a range error instead of writing what it was given. A bad value used to fail the whole
+  response head as a parse error. An asterisk for the length now means "not known" explicitly, and not "0 bytes".
+  Fifteen unit checks and one behaviour check fail on the old core.
+- **A download that does not fit on the disk no longer fills it.** On ext4 and some other file systems
+  `fallocate(2)` takes the extents it can find before it finds that there are too few, and keeps them when it
+  fails. The core left them where they were, so a file a little bigger than the free space was refused and the
+  disk stayed full, with an empty file at the destination, until the failed download was cancelled. On a file
+  system without `fallocate` (FAT, NFS before 4.2, many FUSE mounts) the core sizes the file with `ftruncate`,
+  which reserves nothing, so a file that could never fit was accepted and the download ran until the disk was
+  full. The core now compares the file's size with the free space before it asks for any, and refuses a file that
+  cannot fit at once, saying how big it is and how much is free. When the file cannot be sized for any reason,
+  whatever was taken is given back and the file is removed, and cancelling the failed download later no longer
+  deletes a file somebody has put at that path in the meantime. A file system that reports no capacity, or cannot
+  say, is not refused on that account. A size limit on the file-system-without-`fallocate` path now says "too
+  large for this file system", as it does on the other. Found by the test for this change: against the old core a
+  256 MiB allocation was left behind with an empty file at the destination. It runs through a preloaded shim
+  (`tests/shim_disk.c`) that makes `fallocate` and `fstatvfs` answer the way those file systems do; of its 25
+  checks, 11 fail on the old core, and 10 deliberate breakages of the fix are each caught.
+- **A refused `START` no longer takes the download it names out of the core's list.** Starting an id again
+  replaces the finished, failed or paused entry that has it, and the core removed that entry before it checked
+  the destination, so a `START` that was then refused (because another download uses the same file) made a paused
+  download vanish from the core's list, though its files stayed. Every check now comes first. The behaviour
+  suite has a check for it that fails on the old order.
+- **The sandbox tests no longer raise crash reports on a desktop.** Two scenarios of `tests/test_unit_sandbox.c` end
+  with the kernel killing their child on purpose (a call through the 32-bit entry point, a call in the x32 range), and
+  the signal, SIGSYS, dumps core. A desktop with systemd-coredump or apport takes that for a crash and records it: one
+  run of the suite made 2 reports and `tests/mutation_sandbox.py` made 30, each listed by `coredumpctl`. A core size
+  limit of 0 does not prevent it (when `core_pattern` names a program, the kernel starts it whatever the limit is), so
+  every child of the suite now tells the kernel that it is not dumpable, which stops the dump before it begins, and
+  sets the limit to 0 for machines that write core files. The suite's parent and the core itself are unchanged: a crash
+  of either still leaves its dump. The suite gained 6 checks (165 in all): a child is not dumpable and has no core
+  limit, what it forks is not dumpable either, and the processes that are killed leave no core dump. Against the old
+  test code 2 of them fail on any machine, 5 where a handler such as systemd-coredump is set up and all 6 where core
+  files are written. With such a handler in place, the old tests raised 2 and 30 reports and the new ones none.
 
 ### Security
 
@@ -146,6 +219,31 @@ contain incompatible changes; they are listed under **Changed** or **Removed** a
   Kelvin sign (U+212A) was read as a `k`, before the value was looked up. A real request is unlikely to carry
   such characters, and no way to use this was found, but only printable ASCII with spaces or tabs around it is
   accepted now.
+- **The core's hardening is stated in its Makefile and read back from the binary.** The build relied on Ubuntu's
+  compiler defaults for a position-independent executable and full RELRO, so another distribution's toolchain
+  would have lost them without a word. `core/Makefile` now asks for each one: `-fPIE -pie`, `-z relro -z now`,
+  `-z noexecstack`, the stack protector and stack-clash protection, `-fcf-protection=full` where the target has
+  it, and `_FORTIFY_SOURCE=3` where gcc 12 and glibc 2.34 allow it (2 otherwise; the Makefile said 2 before).
+  `tests/check_binary.sh` reads eight properties back from the built file, the test runner and CI run it, and
+  `tests/test_check_binary.sh` builds a small program with one property removed at a time to show that the check
+  notices each of them.
+- **The core refuses new privileges and the system calls a downloader never makes.** It sets `no_new_privs` and
+  installs a seccomp filter before it reads anything from outside (`core/src/sandbox.c`): no `execve`, no
+  `ptrace`, no namespaces or mounts, no kernel modules, `bpf` or `io_uring`, no terminal injection, and sockets
+  only of the families it uses; a call through another architecture's table ends the process. Anything else is
+  allowed, so a new libc or kernel cannot break the core, and a refused call fails with `EPERM` instead of
+  killing it. `--no-seccomp` or `FLUXDM_NO_SECCOMP=1` turns the filter off. A new unit suite (165 checks, built
+  with and without the sanitizers) states each refused call apart from the source, and `tests/mutation_sandbox.py`
+  breaks the filter 16 ways to show that it notices; the behaviour suite checks every thread of the running core
+  and makes three of the refused calls from inside a download worker.
+- **The core limits how many downloads run at once.** Each running download holds a thread and up to 64 sockets
+  and their buffers, and nothing bounded how many a client could start: a loop in a client was enough to use up
+  the memory or the descriptors of the machine. The core now refuses a `START` or `RESUME` that would make more
+  than 256 running at once (`--max-downloads <n>` changes that, 1 to 4096) with an error that names the limit, and
+  changes nothing else; paused, finished and failed downloads do not count. The daemon's own queue keeps to 4 by
+  default, so only a client that does not use it can reach the limit. The new behaviour test (34 checks) catches
+  nine of ten deliberate breakages of the logic; the tenth only changes an internal error code that the protocol
+  does not carry.
 
 ## [0.1.0] - 2026-10-28
 

@@ -6,9 +6,12 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
+#include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <stdio.h>
 #include <unistd.h>
@@ -67,6 +70,7 @@ flux_conn_t *flux_conn_new(const char *host, uint16_t port, int use_tls) {
     c->use_tls    = (uint8_t)(use_tls != 0);
     c->port       = port;
     c->keepalive  = 0;
+    c->requests_left = UINT32_MAX;      /* the server has not said */
     c->pool_next  = NULL;
 
     strncpy(c->host, host, sizeof(c->host) - 1);
@@ -170,6 +174,16 @@ int flux_conn_finish_connect(flux_conn_t *c) {
         flux_set_syserror("connect");
         c->state = CONN_STATE_ERROR;
         return -1;
+    }
+
+    /* Which peer answered, if it was not pinned: the pool keeps connections to the address that worked. */
+    if (c->addr_len == 0) {
+        struct sockaddr_storage peer;
+        socklen_t plen = sizeof(peer);
+        if (getpeername(c->fd, (struct sockaddr *)&peer, &plen) == 0 && plen <= sizeof(c->addr)) {
+            memcpy(&c->addr, &peer, plen);
+            c->addr_len = plen;
+        }
     }
 
     /* TLS handshake if needed — delegated to https.c */
@@ -351,51 +365,236 @@ size_t flux_conn_buffered(const flux_conn_t *c) {
 
 /* ── Pool ─────────────────────────────────────────────────────────────────── */
 
-void flux_pool_init(flux_conn_pool_t *pool) {
-    pool->head  = NULL;
-    pool->count = 0;
-}
+/* The list is ordered by when the connections went idle, the latest first, so a take finds the freshest and a cap
+ * gives up the stalest. Everything below that touches it holds pool_lock; closing a connection (which for https says
+ * goodbye to the peer) never does: the ones to close are unlinked first and closed after the lock is let go. */
+static pthread_mutex_t pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static flux_conn_t    *pool_head;
+static int             pool_count;
+static uint32_t        pool_idle_ms = FLUX_CONN_IDLE_DEFAULT_S * 1000u;
 
-flux_conn_t *flux_pool_acquire(flux_conn_pool_t *pool,
-                                const char *host, uint16_t port, int tls) {
-    flux_conn_t **pp = &pool->head;
-    while (*pp) {
-        flux_conn_t *c = *pp;
-        if (c->port == port && c->use_tls == (uint8_t)tls
-                && strncmp(c->host, host, sizeof(c->host)) == 0
-                && c->state == CONN_STATE_READY) {
-            *pp = c->pool_next;
-            c->pool_next = NULL;
-            pool->count--;
-            return c;
-        }
-        pp = &(*pp)->pool_next;
-    }
-    return NULL;   /* nothing suitable — caller must create new */
-}
-
-void flux_pool_release(flux_conn_pool_t *pool, flux_conn_t *c) {
-    if (!c || c->state != CONN_STATE_READY || !c->keepalive) {
-        flux_conn_close(c);
-        return;
-    }
-    if (pool->count >= FLUX_CONN_POOL_MAX) {
-        flux_conn_close(c);
-        return;
-    }
-    c->rbuf_start = c->rbuf_end = 0;   /* reset buffer */
-    c->pool_next  = pool->head;
-    pool->head    = c;
-    pool->count++;
-}
-
-void flux_pool_purge(flux_conn_pool_t *pool) {
-    flux_conn_t *c = pool->head;
+static void close_chain(flux_conn_t *c) {
     while (c) {
         flux_conn_t *next = c->pool_next;
+        c->pool_next = NULL;
         flux_conn_close(c);
         c = next;
     }
-    pool->head  = NULL;
-    pool->count = 0;
+}
+
+/* Unlink what has been idle for too long and return it as a chain, for the caller to close. */
+static flux_conn_t *unlink_expired_locked(uint64_t now_ms) {
+    flux_conn_t *dead = NULL;
+    flux_conn_t **pp = &pool_head;
+    while (*pp) {
+        flux_conn_t *c = *pp;
+        if (now_ms >= c->idle_until_ms) {
+            *pp = c->pool_next;
+            pool_count--;
+            c->pool_next = dead;
+            dead = c;
+        } else {
+            pp = &c->pool_next;
+        }
+    }
+    return dead;
+}
+
+static int same_peer(const struct sockaddr_storage *a, socklen_t alen,
+                     const struct sockaddr_storage *b, socklen_t blen) {
+    if (a->ss_family != b->ss_family) return 0;
+    if (a->ss_family == AF_INET && alen >= sizeof(struct sockaddr_in) && blen >= sizeof(struct sockaddr_in)) {
+        const struct sockaddr_in *x = (const struct sockaddr_in *)a, *y = (const struct sockaddr_in *)b;
+        return x->sin_port == y->sin_port && x->sin_addr.s_addr == y->sin_addr.s_addr;
+    }
+    if (a->ss_family == AF_INET6 && alen >= sizeof(struct sockaddr_in6) && blen >= sizeof(struct sockaddr_in6)) {
+        const struct sockaddr_in6 *x = (const struct sockaddr_in6 *)a, *y = (const struct sockaddr_in6 *)b;
+        return x->sin6_port == y->sin6_port && x->sin6_scope_id == y->sin6_scope_id &&
+               memcmp(&x->sin6_addr, &y->sin6_addr, sizeof(x->sin6_addr)) == 0;
+    }
+    return alen == blen && memcmp(a, b, alen) == 0;
+}
+
+static int same_server(const flux_conn_t *c, const char *host, uint16_t port, int tls) {
+    return c->port == port && c->use_tls == (uint8_t)(tls != 0) && strcasecmp(c->host, host) == 0;
+}
+
+int flux_pool_set_idle_ms(uint32_t ms) {
+    if (ms > FLUX_CONN_IDLE_CEILING_S * 1000u) {
+        flux_set_error(FLUX_ERR_BAD_STATE, "an idle connection cannot be kept for more than %d seconds",
+                       FLUX_CONN_IDLE_CEILING_S);
+        return -1;
+    }
+    pthread_mutex_lock(&pool_lock);
+    pool_idle_ms = ms;
+    pthread_mutex_unlock(&pool_lock);
+    if (ms == 0) flux_pool_close_all();
+    return 0;
+}
+
+uint32_t flux_pool_idle_ms(void) {
+    pthread_mutex_lock(&pool_lock);
+    uint32_t ms = pool_idle_ms;
+    pthread_mutex_unlock(&pool_lock);
+    return ms;
+}
+
+int flux_pool_enabled(void) { return flux_pool_idle_ms() != 0; }
+
+uint32_t flux_pool_keep_ms(const flux_conn_t *c) {
+    uint32_t keep = flux_pool_idle_ms();
+    if (keep == 0 || c->requests_left == 0) return 0;
+    if (c->idle_hint_ms != 0) {
+        uint32_t margin = c->idle_hint_ms / 5;
+        if (margin < FLUX_CONN_IDLE_MARGIN_MS) margin = FLUX_CONN_IDLE_MARGIN_MS;
+        if (c->idle_hint_ms <= margin) return 0;            /* it is about to close it: not worth the trouble */
+        if (c->idle_hint_ms - margin < keep) keep = c->idle_hint_ms - margin;
+    }
+    return keep;
+}
+
+/* Has the peer left an idle connection alone? Looks without taking anything: a connection that is still open and
+ * quiet has nothing to read. Data is not quiet (a peer that sends what nobody asked for is not one whose next
+ * response can be told from it), and neither is an end of stream (the peer closed the connection). Over TLS the
+ * socket holds encrypted records, among them ones that mean nothing to the application (the session tickets TLS 1.3
+ * sends after the handshake), so the layer above is asked: it takes what is its own and says "nothing yet". */
+static int idle_conn_alive(flux_conn_t *c) {
+    uint8_t b;
+    if (c->use_tls && c->tls) {
+        extern ssize_t flux_tls_read(flux_conn_t *c, void *b, size_t l);
+        ssize_t n = flux_tls_read(c, &b, 1);
+        return n < 0 && flux_last_error() == FLUX_ERR_WOULDBLOCK;
+    }
+    ssize_t n = recv(c->fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+    return n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
+}
+
+flux_conn_t *flux_pool_take(const char *host, uint16_t port, int tls,
+                            const struct sockaddr *addr, socklen_t addr_len, uint64_t now_ms) {
+    struct sockaddr_storage want;
+    if (addr && addr_len > 0 && addr_len <= sizeof(want)) {
+        memset(&want, 0, sizeof(want));
+        memcpy(&want, addr, addr_len);
+    } else {
+        addr_len = 0;
+    }
+
+    for (;;) {
+        flux_conn_t *found = NULL;
+
+        pthread_mutex_lock(&pool_lock);
+        flux_conn_t *dead = unlink_expired_locked(now_ms);
+        for (flux_conn_t **pp = &pool_head; *pp; pp = &(*pp)->pool_next) {
+            flux_conn_t *c = *pp;
+            if (!same_server(c, host, port, tls)) continue;
+            if (addr_len > 0 && !same_peer(&c->addr, c->addr_len, &want, addr_len)) continue;
+            *pp = c->pool_next;
+            pool_count--;
+            c->pool_next = NULL;
+            found = c;
+            break;
+        }
+        pthread_mutex_unlock(&pool_lock);
+        close_chain(dead);
+
+        if (!found) return NULL;
+        if (idle_conn_alive(found)) {
+            found->bytes_sent = found->bytes_recv = 0;
+            found->reused = 1;
+            return found;
+        }
+        flux_conn_close(found);                /* the peer is gone: look for the next one */
+    }
+}
+
+int flux_conn_went_stale(const flux_conn_t *c, flux_error_t err) {
+    return c && c->reused && c->bytes_recv == 0 && err != FLUX_ERR_TIMEOUT_;
+}
+
+void flux_pool_give(flux_conn_t *c, uint64_t now_ms) {
+    if (!c) return;
+    uint32_t keep = flux_pool_keep_ms(c);
+    if (keep == 0 || !c->keepalive || c->state != CONN_STATE_READY || c->fd < 0 || c->addr_len == 0 ||
+        flux_conn_buffered(c) != 0) {
+        flux_conn_close(c);
+        return;
+    }
+    c->rbuf_start = c->rbuf_end = 0;
+    c->reused = 0;
+    c->idle_until_ms = now_ms + keep;
+
+    pthread_mutex_lock(&pool_lock);
+    flux_conn_t *drop = unlink_expired_locked(now_ms);
+
+    /* Room: of this server first, then of all. The list runs from the newest to the oldest, so the last of a kind is
+     * the one to let go. */
+    int same = 0;
+    flux_conn_t **oldest_same = NULL;
+    for (flux_conn_t **pp = &pool_head; *pp; pp = &(*pp)->pool_next)
+        if (same_server(*pp, c->host, c->port, c->use_tls)) { same++; oldest_same = pp; }
+    if (same >= FLUX_CONN_POOL_PER_HOST && oldest_same) {
+        flux_conn_t *old = *oldest_same;
+        *oldest_same = old->pool_next;
+        pool_count--;
+        old->pool_next = drop;
+        drop = old;
+    }
+    if (pool_count >= FLUX_CONN_POOL_MAX) {
+        flux_conn_t **pp = &pool_head;
+        while (*pp && (*pp)->pool_next) pp = &(*pp)->pool_next;
+        flux_conn_t *old = *pp;
+        if (old) {
+            *pp = NULL;
+            pool_count--;
+            old->pool_next = drop;
+            drop = old;
+        }
+    }
+    c->pool_next = pool_head;
+    pool_head = c;
+    pool_count++;
+    pthread_mutex_unlock(&pool_lock);
+    close_chain(drop);
+}
+
+void flux_pool_drop_host(const char *host, uint16_t port) {
+    flux_conn_t *drop = NULL;
+    pthread_mutex_lock(&pool_lock);
+    flux_conn_t **pp = &pool_head;
+    while (*pp) {
+        flux_conn_t *c = *pp;
+        if (c->port == port && strcasecmp(c->host, host) == 0) {
+            *pp = c->pool_next;
+            pool_count--;
+            c->pool_next = drop;
+            drop = c;
+        } else {
+            pp = &c->pool_next;
+        }
+    }
+    pthread_mutex_unlock(&pool_lock);
+    close_chain(drop);
+}
+
+void flux_pool_reap(uint64_t now_ms) {
+    pthread_mutex_lock(&pool_lock);
+    flux_conn_t *dead = unlink_expired_locked(now_ms);
+    pthread_mutex_unlock(&pool_lock);
+    close_chain(dead);
+}
+
+void flux_pool_close_all(void) {
+    pthread_mutex_lock(&pool_lock);
+    flux_conn_t *all = pool_head;
+    pool_head = NULL;
+    pool_count = 0;
+    pthread_mutex_unlock(&pool_lock);
+    close_chain(all);
+}
+
+int flux_pool_idle_count(void) {
+    pthread_mutex_lock(&pool_lock);
+    int n = pool_count;
+    pthread_mutex_unlock(&pool_lock);
+    return n;
 }

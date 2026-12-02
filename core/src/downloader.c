@@ -43,6 +43,7 @@
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 /* ── Tunables ─────────────────────────────────────────────────────────────── */
@@ -50,6 +51,8 @@
 #define PROBE_BACKOFF_MS    500u         /* first wait between probe attempts       */
 #define PROBE_RETRY_AFTER_MAX_MS 10000u  /* never obey a longer Retry-After here    */
 #define PROBE_FIRST_ADDR_MS 4000u        /* connect budget for all but the last address */
+#define PROBE_DRAIN_MAX     (64u * 1024u) /* the longest body read to its end so that the connection can be kept */
+#define PROBE_DRAIN_MS      300u         /* ...and how long the rest of it is waited for */
 #define MAX_ADDRS           8
 #define PAUSE_WAIT_MS       2000u        /* how long pause/resume wait for the worker */
 #define STOP_WAIT_MS        3000u
@@ -242,12 +245,43 @@ static void dl_retire_locked(flux_registry_t *reg, flux_download_t *dl) {
     dl_free(dl);
 }
 
+/* How many downloads hold a worker: registered and about to be launched, probing, or running. A paused, finished or
+ * failed one holds none. `skip` is not counted: the entry that a new download is about to replace. Registry lock held. */
+static int workers_in_use_locked(const flux_registry_t *reg, const flux_download_t *skip) {
+    int n = 0;
+    for (unsigned b = 0; b < FLUX_REG_BUCKETS; b++) {
+        for (const flux_download_t *d = reg->buckets[b]; d; d = d->hash_next) {
+            dl_state_t s = get_state(d);
+            if (d != skip && (s == DL_IDLE || s == DL_PROBING || s == DL_RUNNING)) n++;
+        }
+    }
+    return n;
+}
+
+static int refuse_for_limit(int limit) {
+    flux_set_error(FLUX_ERR_LIMIT, "too many downloads are running (the limit is %d): wait for one to finish, "
+                   "or pause or cancel one", limit);
+    return -1;
+}
+
 int flux_registry_init(flux_registry_t *reg) {
     memset(reg, 0, sizeof(*reg));
+    reg->max_active = FLUX_ACTIVE_DEFAULT;
     pthread_mutex_init(&reg->lock, NULL);
     flux_bw_init(&reg->global_bw, 0);                 /* unlimited until told otherwise */
     flux_bw_set_burst_ms(&reg->global_bw, DL_BW_BURST_MS);
     return flux_tls_global_init();
+}
+
+int flux_registry_set_max_active(flux_registry_t *reg, int n) {
+    if (!reg || n < 1 || n > FLUX_ACTIVE_CEILING) {
+        flux_set_error(FLUX_ERR_BAD_STATE, "the limit on running downloads must be from 1 to %d", FLUX_ACTIVE_CEILING);
+        return -1;
+    }
+    pthread_mutex_lock(&reg->lock);
+    reg->max_active = n;
+    pthread_mutex_unlock(&reg->lock);
+    return 0;
 }
 
 flux_download_t *flux_registry_find(flux_registry_t *reg, uint32_t id) {
@@ -433,7 +467,8 @@ typedef struct {
 } addr_t;
 
 /* Outcome of one probe attempt */
-enum { PR_OK = 0, PR_INTERRUPTED = 1, PR_FATAL = -1, PR_TRANSIENT = -2 };
+enum { PR_OK = 0, PR_INTERRUPTED = 1, PR_FATAL = -1, PR_TRANSIENT = -2,
+       PR_STALE = -3 };      /* a kept connection that the server had closed (see probe_io_failed) */
 /* Outcome of dl_probe() */
 enum { PROBE_OK = 0, PROBE_INTERRUPTED = 1, PROBE_FAILED = -1 };
 
@@ -462,6 +497,45 @@ static int wait_io(flux_download_t *dl, int fd, short events, uint64_t deadline_
 
 static void probe_close(probe_t *p) {
     if (p->conn) { flux_conn_close(p->conn); p->conn = NULL; }
+}
+
+/* The probe has what it came for and its connection is not going on to carry the download (the answer to the
+ * one-byte range request, a redirect, an error page). If the server means to keep the connection and what is left of
+ * the body is little, read it to its end and give the connection to the pool, where the first segment finds it
+ * instead of paying for another connect and handshake. Anything else is closed. */
+static void probe_release(flux_download_t *dl, probe_t *p) {
+    flux_conn_t *c = p->conn;
+    p->conn = NULL;
+    if (!c) return;
+
+    const http_response_t *r    = &p->resp;
+    uint64_t               left = 0;
+    int keep = c->keepalive && flux_pool_enabled() && flux_seg_host_calm(c->host, c->port, flux_now_ms());
+
+    /* Statuses that carry no body whatever Content-Length says; otherwise the length must be known and small (a chunked
+     * body has none, and is not read: its connection is closed). */
+    if (keep && r->status >= 200 && r->status != 204 && r->status != 304) {
+        if (!r->has_content_length || r->content_length > PROBE_DRAIN_MAX) keep = 0;
+        else left = r->content_length;
+    }
+
+    uint64_t deadline = flux_now_ms() + PROBE_DRAIN_MS;
+    while (keep && left > 0) {
+        size_t have = flux_conn_buffered(c);
+        if (have > 0) {
+            size_t take = have < left ? have : (size_t)left;
+            flux_conn_drain(c, NULL, take);
+            left -= take;
+            continue;
+        }
+        ssize_t n = flux_conn_fill(c);
+        if (n > 0) continue;
+        if (n < 0 && flux_last_error() == FLUX_ERR_WOULDBLOCK && wait_io(dl, c->fd, POLLIN, deadline) == 1) continue;
+        keep = 0;                          /* closed, broken, interrupted or too slow */
+    }
+
+    if (keep) flux_pool_give(c, flux_now_ms());     /* gives the connection up itself if anything is left over */
+    else      flux_conn_close(c);
 }
 
 /* Resolve host:port. IPv4 comes first: a dead IPv6 route is far more common
@@ -523,39 +597,20 @@ static int connect_ready(flux_download_t *dl, flux_conn_t *c, unsigned budget_ms
     return rc == 1 ? 1 : 0;
 }
 
-/* One complete probe round trip: resolve, connect, send, read the response head.
- * On PR_OK, p->conn is a live connection positioned just after the head. */
-static int probe_attempt(flux_download_t *dl, const http_url_t *u, int ranged, probe_t *p) {
-    p->conn = NULL;
-    memset(&p->resp, 0, sizeof(p->resp));
+/* An I/O failure on `c` (the error is already set); closes it. A kept connection that breaks before the server has
+ * said a word was closed by the server while it sat idle, in the moment between our look at it and our request, so
+ * that nothing could have shown it: that is PR_STALE, and the request is made again on a new connection. */
+static int probe_io_failed(flux_conn_t *c) {
+    int stale = flux_conn_went_stale(c, flux_last_error());
+    flux_conn_close(c);
+    return stale ? PR_STALE : PR_TRANSIENT;
+}
 
-    addr_t addrs[MAX_ADDRS];
-    int    transient = 0;
-    int    naddr = resolve_host(u->host, u->port, addrs, &transient);
-    if (naddr < 0) return transient ? PR_TRANSIENT : PR_FATAL;
-    if (interrupted(dl)) return PR_INTERRUPTED;
-
-    int          use_tls = http_url_is_tls(u);
-    flux_conn_t *c       = NULL;
-    int          chosen  = 0;
-
-    for (int i = 0; i < naddr && !c; i++) {
-        flux_conn_t *cand = flux_conn_new(u->host, u->port, use_tls);
-        if (!cand) return PR_FATAL;
-        flux_conn_set_addr(cand, (const struct sockaddr *)&addrs[i].ss, addrs[i].len);
-
-        int rc = connect_ready(dl, cand, i + 1 < naddr ? PROBE_FIRST_ADDR_MS : FLUX_CONN_CONNECT_TOMS);
-        if (rc == 1) { c = cand; chosen = i; continue; }
-
-        flux_conn_close(cand);
-        if (rc < 0) return PR_INTERRUPTED;
-        if (flux_last_error() == FLUX_ERR_TLS_CERT) return PR_FATAL;   /* will not get better */
-    }
-    if (!c) return PR_TRANSIENT;                      /* the last candidate's error is still set */
-
-    /* ── request ── */
+/* Send the request over `c` (connected, handshaken) and read the response head. On PR_OK, p->conn is `c`, positioned
+ * just after the head; on any other result `c` has been closed. */
+static int probe_exchange(flux_download_t *dl, flux_conn_t *c, const http_url_t *u, int ranged, probe_t *p) {
     char req[FLUX_MAX_URL + 1536];
-    int  req_len = http_build_get(req, sizeof(req), u, ranged, 0, 0);
+    int  req_len = http_build_get(req, sizeof(req), u, ranged, 0, 0, flux_pool_enabled());
     if (req_len < 0) {
         flux_conn_close(c);
         flux_set_error(FLUX_ERR_BAD_URL, "request does not fit its buffer (URL too long)");
@@ -573,23 +628,21 @@ static int probe_attempt(flux_download_t *dl, const http_url_t *u, int ranged, p
             if (w == 0) { flux_conn_close(c); flux_set_error(FLUX_ERR_TIMEOUT_, "sending the request timed out"); return PR_TRANSIENT; }
             continue;
         }
-        flux_conn_close(c);
-        return PR_TRANSIENT;
+        return probe_io_failed(c);
     }
 
     /* ── response head ── */
     deadline = flux_now_ms() + FLUX_CONN_RECV_TOMS;
     for (;;) {
         int hr = flux_http_read_head(c, &p->resp);
-        if (hr < 0) { flux_conn_close(c); return PR_TRANSIENT; }
+        if (hr < 0) return probe_io_failed(c);
         if (hr == 1) break;
 
         ssize_t n = flux_conn_fill(c);
         if (n > 0) continue;
         if (n == 0) {
-            flux_conn_close(c);
             flux_set_error(FLUX_ERR_NETWORK, "connection closed before the response headers arrived");
-            return PR_TRANSIENT;
+            return probe_io_failed(c);
         }
         if (flux_last_error() == FLUX_ERR_WOULDBLOCK) {
             int w = wait_io(dl, c->fd, POLLIN, deadline);
@@ -602,11 +655,66 @@ static int probe_attempt(flux_download_t *dl, const http_url_t *u, int ranged, p
             }
             continue;
         }
-        flux_conn_close(c);
-        return PR_TRANSIENT;
+        return probe_io_failed(c);
     }
 
-    p->conn     = c;
+    p->conn = c;
+    return PR_OK;
+}
+
+/* One complete probe round trip: find a connection (kept, or resolve and connect), send, read the response head.
+ * On PR_OK, p->conn is a live connection positioned just after the head. */
+static int probe_attempt(flux_download_t *dl, const http_url_t *u, int ranged, probe_t *p) {
+    p->conn = NULL;
+    memset(&p->resp, 0, sizeof(p->resp));
+
+    int use_tls = http_url_is_tls(u);
+
+    /* A connection kept from an earlier request to this server needs no lookup, no connect and no handshake. Whether
+     * its peer has hung up is looked at when it is taken; one that hangs up after that costs a repeat on a new
+     * connection (PR_STALE) and nothing else. */
+    if (flux_pool_enabled()) {
+        flux_conn_t *kept = flux_pool_take(u->host, u->port, use_tls, NULL, 0, flux_now_ms());
+        if (kept) {
+            struct sockaddr_storage peer     = kept->addr;      /* the exchange closes the connection when it fails */
+            socklen_t               peer_len = kept->addr_len;
+            int rc = probe_exchange(dl, kept, u, ranged, p);
+            if (rc == PR_OK) {
+                p->addr     = peer;
+                p->addr_len = peer_len;
+                return PR_OK;
+            }
+            if (rc != PR_STALE) return rc;
+            flux_log(2, "download %u: the server had closed the idle connection — using a new one", dl->id);
+        }
+    }
+
+    addr_t addrs[MAX_ADDRS];
+    int    transient = 0;
+    int    naddr = resolve_host(u->host, u->port, addrs, &transient);
+    if (naddr < 0) return transient ? PR_TRANSIENT : PR_FATAL;
+    if (interrupted(dl)) return PR_INTERRUPTED;
+
+    flux_conn_t *c       = NULL;
+    int          chosen  = 0;
+
+    for (int i = 0; i < naddr && !c; i++) {
+        flux_conn_t *cand = flux_conn_new(u->host, u->port, use_tls);
+        if (!cand) return PR_FATAL;
+        flux_conn_set_addr(cand, (const struct sockaddr *)&addrs[i].ss, addrs[i].len);
+
+        int rc = connect_ready(dl, cand, i + 1 < naddr ? PROBE_FIRST_ADDR_MS : FLUX_CONN_CONNECT_TOMS);
+        if (rc == 1) { c = cand; chosen = i; continue; }
+
+        flux_conn_close(cand);
+        if (rc < 0) return PR_INTERRUPTED;
+        if (flux_last_error() == FLUX_ERR_TLS_CERT) return PR_FATAL;   /* will not get better */
+    }
+    if (!c) return PR_TRANSIENT;                      /* the last candidate's error is still set */
+
+    int rc = probe_exchange(dl, c, u, ranged, p);
+    if (rc != PR_OK) return rc;
+
     p->addr     = addrs[chosen].ss;
     p->addr_len = addrs[chosen].len;
     return PR_OK;
@@ -634,6 +742,7 @@ static int probe_fetch(flux_download_t *dl, const http_url_t *u, int ranged, pro
             uint64_t now      = flux_now_ms();
             uint32_t after_ms = p->resp.retry_after_s * 1000u;
             flux_gate_note_refusal(u->host, u->port, now, after_ms);
+            flux_pool_drop_host(u->host, u->port);       /* idle connections hold slots it has said it lacks */
             char why[96];
             snprintf(why, sizeof(why), "HTTP %d %s", p->resp.status, p->resp.reason);
             flux_seg_report_gate(u->host, u->port, now, why, after_ms);
@@ -725,7 +834,7 @@ static int dl_probe(flux_download_t *dl) {
                 flux_set_error(FLUX_ERR_BAD_URL, "redirect to an invalid or unsupported location");
                 return PROBE_FAILED;
             }
-            probe_close(&p);
+            probe_release(dl, &p);              /* a hop to the same server goes over the same connection */
             cur = next;
             continue;
         }
@@ -733,7 +842,7 @@ static int dl_probe(flux_download_t *dl) {
         /* A server that chokes on the Range header (or reports an empty file as
          * 416) gets one plain GET before we give up. */
         if (ranged && (st == 400 || st == 405 || st == 416 || st == 501)) {
-            probe_close(&p);
+            probe_release(dl, &p);
             ranged = 0;
             continue;
         }
@@ -759,12 +868,15 @@ static int dl_probe(flux_download_t *dl) {
 
     if (st == 206) {
         /* Content-Range: bytes 0-0/TOTAL */
-        if (r->has_content_range && !r->content_range_unsat &&
-            r->content_range_start == 0 && r->content_range_total > 0) {
+        if (r->has_content_range && !r->content_range_unsat && r->content_range_start == 0 &&
+            r->content_range_total_known && r->content_range_total > 0) {
             total  = r->content_range_total;
             ranges = 1;
         }
-        /* A 206 we cannot make sense of is treated like a server without ranges. */
+        /* A 206 we cannot make sense of (no usable Content-Range, or one that cannot be true) is treated like a
+         * server without ranges: the download goes on as one plain stream. */
+        if (!ranges && r->content_range_bad)
+            flux_log(1, "download %u: the server's Content-Range cannot be true; using one plain stream", dl->id);
     } else {
         if (r->has_content_length && !r->chunked) total = r->content_length;
         empty = r->has_content_length && !r->chunked && r->content_length == 0;
@@ -798,7 +910,7 @@ static int dl_probe(flux_download_t *dl) {
             p.conn          = NULL;
         }
     }
-    probe_close(&p);
+    probe_release(dl, &p);            /* the one-byte answer: the first segment takes its connection from the pool */
 
     flux_log(1, "download %u: %s — %s, %s", dl->id, log_url(dl),
              total ? "size known" : "size unknown",
@@ -847,31 +959,70 @@ static int open_data_file(flux_download_t *dl, int fresh) {
     return 0;
 }
 
+/* How many bytes a new file can still grow by on the file system `fd` is on: what an unprivileged user may use
+ * (f_bavail), in the unit the file system counts in. UINT64_MAX when the file system does not say: some FUSE, network
+ * and phone mounts answer with every count zero, and a mount that reports no capacity has not reported being full. */
+static uint64_t fs_free_bytes(int fd) {
+    struct statvfs sv;
+    if (fstatvfs(fd, &sv) != 0 || sv.f_blocks == 0) return UINT64_MAX;
+    uint64_t unit = sv.f_frsize ? sv.f_frsize : sv.f_bsize, bytes;
+    if (unit == 0 || __builtin_mul_overflow((uint64_t)sv.f_bavail, unit, &bytes)) return UINT64_MAX;
+    return bytes;
+}
+
+/* The error for an output file that could not be given its size; `e` is the errno of the call that refused. */
+static int size_failed(int e, uint64_t size) {
+    if (e == ENOSPC || e == EDQUOT)
+        flux_set_error(FLUX_ERR_DISK_SPACE, "not enough disk space for %llu bytes", (unsigned long long)size);
+    else if (e == EFBIG)
+        flux_set_error(FLUX_ERR_DISK_WRITE, "a file of %llu bytes is too large for this file system",
+                       (unsigned long long)size);
+    else
+        flux_set_error(FLUX_ERR_DISK_WRITE, "cannot size the output file: %s", strerror(e));
+    return -1;
+}
+
 /* Reserve the whole file up front: fails early and cleanly when the disk is too
  * small, and keeps the file contiguous. Uses fallocate(2) directly — glibc's
  * posix_fallocate() silently falls back to writing zeros block by block on
- * file systems without support, which can take minutes for a large file. */
+ * file systems without support, which can take minutes for a large file.
+ *
+ * Looks at the free space first, for two reasons. Where fallocate(2) is not available the sparse file below
+ * promises the space without reserving any of it, so nothing else would say no until the disk filled, hours into the
+ * download. And on ext4 and others, fallocate(2) takes the extents it can find before it finds there are no more,
+ * and keeps them when it fails: asking for more than there is leaves the disk full. */
 static int preallocate(int fd, uint64_t size) {
     if (size == 0) return 0;
+
+    uint64_t room = fs_free_bytes(fd);
+    if (size > room) {
+        flux_set_error(FLUX_ERR_DISK_SPACE, "not enough free space: the file needs %llu bytes and %llu are free",
+                       (unsigned long long)size, (unsigned long long)room);
+        return -1;
+    }
+
     if (fallocate(fd, 0, 0, (off_t)size) == 0) return 0;
 
     int e = errno;
-    if (e == ENOSPC || e == EDQUOT) {
-        flux_set_error(FLUX_ERR_DISK_SPACE, "not enough disk space for %llu bytes", (unsigned long long)size);
-        return -1;
-    }
-    if (e == EFBIG) {
-        flux_set_error(FLUX_ERR_DISK_WRITE, "a file of %llu bytes is too large for this file system",
-                       (unsigned long long)size);
-        return -1;
-    }
+    if (e == ENOSPC || e == EDQUOT || e == EFBIG) return size_failed(e, size);
+
     /* EOPNOTSUPP / ENOSYS / EINVAL / EPERM: no native preallocation here. A
      * sparse file of the right size is just as usable. */
-    if (ftruncate(fd, (off_t)size) < 0) {
-        flux_set_error(FLUX_ERR_DISK_WRITE, "cannot size the output file: %s", strerror(errno));
-        return -1;
-    }
+    if (ftruncate(fd, (off_t)size) < 0) return size_failed(errno, size);
     return 0;
+}
+
+/* The output file was created for this download and nothing has been written to it: give it up. The truncation
+ * releases whatever a failed fallocate(2) kept even if the unlink were to fail, and owns_file is cleared so that
+ * cancelling the failed download later cannot delete a file that somebody else has since put at the same path. */
+static void discard_output(flux_download_t *dl) {
+    if (dl->file_fd >= 0) {
+        if (ftruncate(dl->file_fd, 0) != 0) { /* the unlink below still releases the blocks */ }
+        close(dl->file_fd);
+        dl->file_fd = -1;
+    }
+    if (dl->owns_file) unlink(dl->file_path);
+    dl->owns_file = 0;
 }
 
 /* Length of `url` up to (not including) its query or fragment. */
@@ -934,6 +1085,34 @@ static int add_segment(flux_download_t *dl, unsigned index, uint64_t start, uint
     return 0;
 }
 
+/* A download that starts from nothing: give the output file its size, then cut it into segments. On failure the
+ * caller discards the file, which has nothing in it. */
+static int layout_fresh(flux_download_t *dl, uint64_t total, unsigned *segs_used) {
+    if (preallocate(dl->file_fd, total) < 0) return -1;
+    ASTORE(&dl->downloaded_bytes, 0);
+
+    unsigned n = dl->want_segs ? dl->want_segs : DEFAULT_SEGMENTS;
+    if (!dl->accept_ranges || total == 0) {
+        n = 1;
+    } else {
+        uint64_t by_size = total / FLUX_MIN_SEGMENT_BYTES;
+        if (by_size < 1) by_size = 1;
+        if (n > by_size) n = (unsigned)by_size;
+    }
+    if (n > FLUX_DL_MAX_SEGMENTS) n = FLUX_DL_MAX_SEGMENTS;
+
+    uint64_t chunk = n > 1 ? total / n : total;
+    if (n > 1 && chunk >= ALIGN_SEG) chunk &= ~(uint64_t)(ALIGN_SEG - 1u);
+
+    for (unsigned i = 0; i < n; i++) {
+        uint64_t start = (uint64_t)i * chunk;
+        uint64_t end   = i + 1 == n ? (total ? total - 1u : UINT64_MAX) : start + chunk - 1u;
+        if (add_segment(dl, i, start, end, 0) < 0) return -1;
+    }
+    *segs_used = n;
+    return 0;
+}
+
 /* Everything between "we know what the file is" and "start downloading":
  * resume decision, output file, pre-allocation, segment layout. */
 static int dl_prepare(flux_download_t *dl) {
@@ -975,28 +1154,7 @@ static int dl_prepare(flux_download_t *dl) {
     if (segs_used == 0) {
         remove_resume_files(dl);
         if (open_data_file(dl, 1) < 0) return -1;
-        if (preallocate(dl->file_fd, total) < 0) return -1;
-        ASTORE(&dl->downloaded_bytes, 0);
-
-        unsigned n = dl->want_segs ? dl->want_segs : DEFAULT_SEGMENTS;
-        if (!dl->accept_ranges || total == 0) {
-            n = 1;
-        } else {
-            uint64_t by_size = total / FLUX_MIN_SEGMENT_BYTES;
-            if (by_size < 1) by_size = 1;
-            if (n > by_size) n = (unsigned)by_size;
-        }
-        if (n > FLUX_DL_MAX_SEGMENTS) n = FLUX_DL_MAX_SEGMENTS;
-
-        uint64_t chunk = n > 1 ? total / n : total;
-        if (n > 1 && chunk >= ALIGN_SEG) chunk &= ~(uint64_t)(ALIGN_SEG - 1u);
-
-        for (unsigned i = 0; i < n; i++) {
-            uint64_t start = (uint64_t)i * chunk;
-            uint64_t end   = i + 1 == n ? (total ? total - 1u : UINT64_MAX) : start + chunk - 1u;
-            if (add_segment(dl, i, start, end, 0) < 0) return -1;
-        }
-        segs_used = n;
+        if (layout_fresh(dl, total, &segs_used) < 0) { discard_output(dl); return -1; }   /* the error is set */
     }
 
     ASTORE(&dl->num_segs, (uint8_t)segs_used);
@@ -1526,22 +1684,21 @@ flux_download_t *flux_dl_start(flux_registry_t   *reg,
 
     /* The same id again: refuse while its worker is running, replace it
      * otherwise (a finished, failed or paused download being started afresh —
-     * its partial file is picked up through the resume state). */
+     * its partial file is picked up through the resume state). Nothing is
+     * replaced until every check below has passed, so a refused START leaves
+     * the registry as it was. */
     flux_download_t *old = reg_find_locked(reg, id);
-    if (old) {
-        if (dl_alive(old)) {
-            pthread_mutex_unlock(&reg->lock);
-            flux_set_error(FLUX_ERR_DUPLICATE, "download %u is already running", id);
-            dl_free(dl);
-            return NULL;
-        }
-        dl_retire_locked(reg, old);
+    if (old && dl_alive(old)) {
+        pthread_mutex_unlock(&reg->lock);
+        flux_set_error(FLUX_ERR_DUPLICATE, "download %u is already running", id);
+        dl_free(dl);
+        return NULL;
     }
 
     /* Two live downloads writing the same file would corrupt each other. */
     for (unsigned b = 0; b < FLUX_REG_BUCKETS; b++) {
         for (flux_download_t *d = reg->buckets[b]; d; d = d->hash_next) {
-            if (strcmp(d->file_path, dest_path) == 0 && (dl_alive(d) || get_state(d) == DL_PAUSED)) {
+            if (d != old && strcmp(d->file_path, dest_path) == 0 && (dl_alive(d) || get_state(d) == DL_PAUSED)) {
                 uint32_t other = d->id;
                 pthread_mutex_unlock(&reg->lock);
                 flux_set_error(FLUX_ERR_DUPLICATE, "the destination file is already used by download %u", other);
@@ -1551,6 +1708,15 @@ flux_download_t *flux_dl_start(flux_registry_t   *reg,
         }
     }
 
+    int limit = reg->max_active;
+    if (workers_in_use_locked(reg, old) >= limit) {
+        pthread_mutex_unlock(&reg->lock);
+        refuse_for_limit(limit);
+        dl_free(dl);
+        return NULL;
+    }
+
+    if (old) dl_retire_locked(reg, old);
     reg_insert_locked(reg, dl);
     pthread_mutex_unlock(&reg->lock);
     return dl;
@@ -1584,7 +1750,7 @@ int flux_dl_pause(flux_download_t *dl) {
     return 0;
 }
 
-int flux_dl_resume(flux_download_t *dl) {
+int flux_dl_resume(flux_registry_t *reg, flux_download_t *dl) {
     if (dl_alive(dl)) {
         int expected = 1;
         if (__atomic_compare_exchange_n(&dl->want_paused, &expected, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
@@ -1605,6 +1771,13 @@ int flux_dl_resume(flux_download_t *dl) {
         flux_set_error(FLUX_ERR_BAD_STATE, "download %u is %s and cannot be resumed", dl->id, state_name(s));
         return -1;
     }
+
+    pthread_mutex_lock(&reg->lock);
+    int limit = reg->max_active;
+    int busy  = workers_in_use_locked(reg, dl);
+    pthread_mutex_unlock(&reg->lock);
+    if (busy >= limit) return refuse_for_limit(limit);
+
     if (dl->thread_started && !dl->joined) { pthread_join(dl->thread, NULL); dl->joined = 1; }
     return launch_worker(dl);
 }

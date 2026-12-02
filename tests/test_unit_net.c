@@ -212,7 +212,7 @@ static void test_request_builder(void) {
 
     char buf[2048];
     http_url_parse("http://example.com:8080/dir/f.bin?t=1", &u);
-    int n = http_build_get(buf, sizeof(buf), &u, 1, 100, 199);
+    int n = http_build_get(buf, sizeof(buf), &u, 1, 100, 199, 0);
     EXPECT(n > 0 && (size_t)n == strlen(buf));
     EXPECT(strncmp(buf, "GET /dir/f.bin?t=1 HTTP/1.1\r\n", 29) == 0);
     EXPECT(strstr(buf, "\r\nHost: example.com:8080\r\n") != NULL);
@@ -223,24 +223,33 @@ static void test_request_builder(void) {
     EXPECT(strstr(buf, "Authorization") == NULL);
     EXPECT(n >= 4 && memcmp(buf + n - 4, "\r\n\r\n", 4) == 0);
 
-    n = http_build_get(buf, sizeof(buf), &u, 1, 0, 0);
+    n = http_build_get(buf, sizeof(buf), &u, 1, 0, 0, 0);
     EXPECT(strstr(buf, "\r\nRange: bytes=0-0\r\n") != NULL);
-    n = http_build_get(buf, sizeof(buf), &u, 1, 5000, UINT64_MAX);
+    n = http_build_get(buf, sizeof(buf), &u, 1, 5000, UINT64_MAX, 0);
     EXPECT(strstr(buf, "\r\nRange: bytes=5000-\r\n") != NULL);
-    n = http_build_get(buf, sizeof(buf), &u, 0, 0, 0);
+    n = http_build_get(buf, sizeof(buf), &u, 0, 0, 0, 0);
     EXPECT(n > 0 && strstr(buf, "Range:") == NULL);
 
     http_url_parse("http://user:p%40ss@example.com/x", &u);
-    n = http_build_get(buf, sizeof(buf), &u, 0, 0, 0);
+    n = http_build_get(buf, sizeof(buf), &u, 0, 0, 0, 0);
     EXPECT(strstr(buf, "\r\nAuthorization: Basic dXNlcjpwQHNz\r\n") != NULL);   /* base64("user:p@ss") */
     http_url_parse("http://a:b@example.com/x", &u);
-    n = http_build_get(buf, sizeof(buf), &u, 0, 0, 0);
+    n = http_build_get(buf, sizeof(buf), &u, 0, 0, 0, 0);
     EXPECT(strstr(buf, "Authorization: Basic YTpi\r\n") != NULL);              /* base64("a:b")      */
     http_url_parse("http://ab:c@example.com/x", &u);
-    n = http_build_get(buf, sizeof(buf), &u, 0, 0, 0);
+    n = http_build_get(buf, sizeof(buf), &u, 0, 0, 0, 0);
     EXPECT(strstr(buf, "Authorization: Basic YWI6Yw==\r\n") != NULL);          /* padding            */
 
-    EXPECT_EQ(http_build_get(buf, 20, &u, 0, 0, 0), -1);                        /* does not fit       */
+    EXPECT_EQ(http_build_get(buf, 20, &u, 0, 0, 0, 0), -1);                        /* does not fit       */
+
+    /* With reuse the request leaves the connection open: no Connection header at all (HTTP/1.1 keeps by default). */
+    http_url_parse("http://example.com:8080/dir/f.bin?t=1", &u);
+    n = http_build_get(buf, sizeof(buf), &u, 1, 100, 199, 1);
+    EXPECT(n > 0 && strstr(buf, "Connection") == NULL && strstr(buf, "close") == NULL);
+    EXPECT(strstr(buf, "\r\nRange: bytes=100-199\r\n") != NULL);
+    EXPECT(strstr(buf, "\r\nHost: example.com:8080\r\n") != NULL);
+    n = http_build_get(buf, sizeof(buf), &u, 1, 100, 199, 0);
+    EXPECT(strstr(buf, "\r\nConnection: close\r\n") != NULL);
     (void)n;
 }
 

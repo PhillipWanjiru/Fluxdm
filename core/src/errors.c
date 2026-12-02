@@ -85,6 +85,7 @@ const char *flux_strerror(flux_error_t code) {
         case FLUX_ERR_DUPLICATE:  return "Duplicate download ID";
         case FLUX_ERR_NOT_FOUND_: return "Download not found";
         case FLUX_ERR_CHECKSUM_:  return "Checksum mismatch";
+        case FLUX_ERR_LIMIT:      return "Too many downloads";
         case FLUX_ERR_IPC_BIND:   return "IPC bind failed";
         case FLUX_ERR_IPC_ACCEPT: return "IPC accept failed";
         case FLUX_ERR_IPC_MSG:    return "IPC message error";
