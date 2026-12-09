@@ -88,4 +88,21 @@ const TYPES = {
 /* What to tell the page a file is. Anything not listed is opaque bytes, which the page cannot run. */
 const mimeType = (file) => TYPES[path.extname(file).toLowerCase()] || "application/octet-stream";
 
-module.exports = { contentSecurityPolicy, isTrustedUrl, mimeType, resolveAppFile };
+/* The command-line switches that open a debugger on the app: Node's inspector (--inspect, --inspect-brk,
+ * --inspect-port…) and Chromium's remote debugging (--remote-debugging-port, -pipe, -address, and
+ * --remote-allow-origins, which only matters with them). Chromium also reads a switch written with one dash, so both
+ * spellings count. Returns the switches' names, without any =value, in the order they were given. */
+function debuggingFlags(argv) {
+  const found = [];
+  for (const arg of Array.isArray(argv) ? argv : []) {
+    const match = /^(--?)([^=]+)/.exec(arg);
+    if (!match) continue;
+    const name = match[2];
+    if (name.startsWith("inspect") || name.startsWith("remote-debugging-") || name === "remote-allow-origins") {
+      found.push(`${match[1]}${name}`);
+    }
+  }
+  return found;
+}
+
+module.exports = { contentSecurityPolicy, debuggingFlags, isTrustedUrl, mimeType, resolveAppFile };

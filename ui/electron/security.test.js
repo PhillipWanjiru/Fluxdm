@@ -1,7 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const path = require("path");
-const { contentSecurityPolicy, isTrustedUrl, mimeType, resolveAppFile } = require("./security");
+const { contentSecurityPolicy, debuggingFlags, isTrustedUrl, mimeType, resolveAppFile } = require("./security");
 
 const directives = (policy) =>
   Object.fromEntries(
@@ -138,4 +138,58 @@ test("a file's type comes from its extension, any case, and unknown files are op
   assert.equal(mimeType("/b/favicon.ico"), "image/x-icon");
   assert.equal(mimeType("/b/run.sh"), "application/octet-stream");
   assert.equal(mimeType("/b/LICENSE"), "application/octet-stream");
+});
+
+test("every switch that opens a debugger is found, with its value taken off", () => {
+  assert.deepEqual(
+    debuggingFlags([
+      "--inspect",
+      "--inspect=127.0.0.1:9229",
+      "--inspect-brk",
+      "--inspect-port=9230",
+      "--remote-debugging-port=9222",
+      "--remote-debugging-pipe",
+      "--remote-debugging-address=0.0.0.0",
+      "--remote-allow-origins=*",
+    ]),
+    [
+      "--inspect",
+      "--inspect",
+      "--inspect-brk",
+      "--inspect-port",
+      "--remote-debugging-port",
+      "--remote-debugging-pipe",
+      "--remote-debugging-address",
+      "--remote-allow-origins",
+    ]
+  );
+});
+
+test("Chromium reads a switch with one dash too, so that spelling is found as well", () => {
+  assert.deepEqual(debuggingFlags(["-remote-debugging-port=9222", "-inspect"]), ["-remote-debugging-port", "-inspect"]);
+});
+
+test("switches that are not debuggers, and values that look like one, are left alone", () => {
+  assert.deepEqual(
+    debuggingFlags([
+      "--no-sandbox",
+      "--disable-gpu",
+      "--enable-features=Inspector",
+      "--user-data-dir=/home/u/--inspect",
+      "--remote-debugger", /* not a switch of Chromium's */
+      "/home/u/--inspect",
+      "inspect",
+      "-",
+      "--",
+      "",
+    ]),
+    []
+  );
+});
+
+test("what is not a list of text is no debugger", () => {
+  assert.deepEqual(debuggingFlags(undefined), []);
+  assert.deepEqual(debuggingFlags(null), []);
+  assert.deepEqual(debuggingFlags("--inspect"), []);
+  assert.deepEqual(debuggingFlags([undefined, null, 7, {}, "--inspect"]), ["--inspect"]);
 });

@@ -6,4 +6,11 @@ const os = require("os");
 const { launchOptions } = require("./launch");
 const { startShell } = require("./shell");
 
-startShell({ electron, ...launchOptions(process.env, { dirname: __dirname, homedir: os.homedir() }) });
+/* app.isPackaged is what tells a packaged app from `electron .`: only the second may be told it is a development run,
+ * and only it keeps Electron's menu and developer tools. */
+const { isPackaged: packaged } = electron.app;
+startShell({
+  electron,
+  ...launchOptions(process.env, { dirname: __dirname, homedir: os.homedir(), packaged }),
+  argv: process.argv.slice(1),
+});

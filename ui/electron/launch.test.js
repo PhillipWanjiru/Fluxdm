@@ -22,6 +22,13 @@ test("NODE_ENV=development shows the development server, and no other value does
   }
 });
 
+test("a packaged app is never a development run, whatever NODE_ENV says", () => {
+  assert.equal(launchOptions({ NODE_ENV: "development" }, { ...where, packaged: true }).dev, false);
+  assert.equal(launchOptions({ NODE_ENV: "development" }, { ...where, packaged: false }).dev, true);
+  assert.equal(launchOptions({ NODE_ENV: "development" }, where).dev, true, "not packaged unless it says so");
+  assert.equal(launchOptions({}, { ...where, packaged: true }).dev, false);
+});
+
 test("FLUXDM_TOKEN_FILE names the token file; an empty one names nothing", () => {
   assert.equal(launchOptions({ FLUXDM_TOKEN_FILE: "/run/secret/token" }, where).tokenFile, "/run/secret/token");
   assert.equal(launchOptions({ FLUXDM_TOKEN_FILE: "" }, where).tokenFile, "/home/user/.fluxdm/api-token");
