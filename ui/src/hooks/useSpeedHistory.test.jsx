@@ -4,7 +4,9 @@ import { Provider } from "react-redux";
 import { fromDaemon } from "../model/downloads";
 import { daemonDownload } from "../testing/fixtures";
 import { makeStore } from "../store";
+import { linkChanged } from "../store/connectionSlice";
 import { received } from "../store/downloadsSlice";
+import { Link } from "../model/connection";
 import { useSpeedHistory } from "./useSpeedHistory";
 
 beforeEach(() => jest.useFakeTimers("modern"));
@@ -12,6 +14,7 @@ afterEach(() => jest.useRealTimers());
 
 function setup(windowSize) {
   const store = makeStore();
+  store.dispatch(linkChanged(Link.LIVE));
   const seen = { history: [] };
   function Probe() {
     seen.history = useSpeedHistory(windowSize);
@@ -24,7 +27,8 @@ function setup(windowSize) {
   );
   const tick = (seconds = 1) => act(() => void jest.advanceTimersByTime(seconds * 1000));
   const set = (downloads) => act(() => void store.dispatch(received(downloads.map((d) => fromDaemon(daemonDownload(d))))));
-  return { seen, tick, set, unmount };
+  const link = (state) => act(() => void store.dispatch(linkChanged(state)));
+  return { seen, tick, set, link, unmount };
 }
 
 const speeds = (seen) => seen.history.map((p) => p.speed);
@@ -68,5 +72,16 @@ describe("useSpeedHistory", () => {
     unmount();
     expect(() => tick(5)).not.toThrow();
     expect(jest.getTimerCount()).toBe(0);
+  });
+
+  test("takes zero for the seconds in which the feed is not live, and the speed again when it is", () => {
+    const { seen, tick, set, link } = setup(5);
+    set([{ id: 1, status: 1, speedBps: 400 }]);
+    tick();
+    link(Link.OFFLINE); /* the last speed is still in the store, but it is no longer the speed */
+    tick(2);
+    link(Link.LIVE);
+    tick();
+    expect(speeds(seen)).toEqual([0, 400, 0, 0, 400]);
   });
 });

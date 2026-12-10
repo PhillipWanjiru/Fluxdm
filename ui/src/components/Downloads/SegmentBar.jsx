@@ -4,14 +4,15 @@
 import React from "react";
 import { State } from "../../model/downloads";
 const COLORS = { [State.COMPLETE]:"var(--blue)", [State.PAUSED]:"#555", [State.QUEUED]:"#555", [State.FAILED]:"var(--red)" };
-export default function SegmentBar({ pct=0, segments=8, state=State.DOWNLOADING, label="Progress" }) {
+/* muted: the progress is the last known, not current (see DownloadItem), so it is drawn in the grey of a paused one. */
+export default function SegmentBar({ pct=0, segments=8, state=State.DOWNLOADING, muted=false, label="Progress" }) {
   const count = Math.max(1, segments || 8);
   const filled = Math.round((pct/100)*count);
-  const color = COLORS[state] || "var(--green)";
+  const color = muted ? COLORS[State.PAUSED] : COLORS[state] || "var(--green)";
   return (
     <div role="progressbar" aria-label={label} aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct} style={{display:"flex",gap:2,margin:"6px 0 2px"}}>
       {Array.from({length:count}).map((_,i)=>(
-        <div key={i} style={{height:4,flex:1,borderRadius:2,
+        <div key={i} data-testid="segment" style={{height:4,flex:1,borderRadius:2,
           background:i<filled?color:"var(--border)",transition:"background 0.3s"}}/>
       ))}
     </div>

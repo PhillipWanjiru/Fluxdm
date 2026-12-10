@@ -7,6 +7,7 @@ import SpeedGraph from "../Shared/SpeedGraph";
 import { useSpeedHistory } from "../../hooks/useSpeedHistory";
 import { formatSpeed } from "../../model/format";
 import AddDownloadModal from "../Modals/AddDownloadModal";
+import { selectStale } from "../../store/connectionSlice";
 import { selectCounts, selectTab, selectTotalSpeed } from "../../store/downloadsSlice";
 
 const TABS = ["active","queued","complete","failed"];
@@ -17,6 +18,7 @@ export default function DownloadList() {
   const counts                = useSelector(selectCounts);
   const filtered              = useSelector(s => selectTab(s, tab));
   const speed                 = useSelector(selectTotalSpeed);
+  const stale                 = useSelector(selectStale);
   const speedHistory          = useSpeedHistory();
 
   return (
@@ -40,7 +42,7 @@ export default function DownloadList() {
       <div style={{margin:"16px 20px 0",background:"var(--bg-panel)",border:"1px solid var(--border)",borderRadius:8,padding:"12px 16px"}}>
         <div style={{display:"flex",justifyContent:"space-between",marginBottom:8}}>
           <span style={{fontSize:9,color:"var(--text-dim)",letterSpacing:1}}>LIVE SPEED</span>
-          <span style={{fontSize:10,color:"var(--green)"}}>↓ {formatSpeed(speed)}</span>
+          <span style={{fontSize:10,color:stale?"var(--text-dim)":"var(--green)"}}>↓ {stale?"—":formatSpeed(speed)}</span>
         </div>
         <SpeedGraph data={speedHistory}/>
       </div>
@@ -54,7 +56,7 @@ export default function DownloadList() {
 
       <div style={{flex:1,overflowY:"auto",padding:"12px 20px 20px"}}>
         {filtered.length===0&&<div style={{textAlign:"center",padding:40,color:"var(--text-dim)",fontSize:11}}>NO DOWNLOADS IN THIS VIEW</div>}
-        {filtered.map(d=><DownloadItem key={d.id} dl={d}/>)}
+        {filtered.map(d=><DownloadItem key={d.id} dl={d} stale={stale}/>)}
       </div>
     </div>
   );

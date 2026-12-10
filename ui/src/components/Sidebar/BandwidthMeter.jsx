@@ -6,10 +6,10 @@ import React from "react";
 import { useSelector } from "react-redux";
 import { formatSpeed } from "../../model/format";
 import { selectLimitBps } from "../../store/bandwidthSlice";
-import { selectTotalSpeed } from "../../store/downloadsSlice";
+import { selectLiveSpeed } from "../../store/selectors";
 
 export default function BandwidthMeter() {
-  const speed = useSelector(selectTotalSpeed);
+  const speed = useSelector(selectLiveSpeed);
   const limit = useSelector(selectLimitBps);
   const limited = limit !== null && limit > 0;
   const used = limited ? Math.min(speed, limit) : 0; /* a burst above the limit is shown as the limit */

@@ -1,7 +1,11 @@
 /* FluxDM — Downloads/DownloadItem.jsx
  * One download: how far it is, what can be done to it in its state, and, opened, where it came from and went.
  * What it can do is the daemon's own rule (api/DownloadController): pause a running or queued download, resume a
- * paused one, retry a failed one, remove any. Each waits for the daemon's answer, and a refusal is shown here. */
+ * paused one, retry a failed one, remove any. Each waits for the daemon's answer, and a refusal is shown here.
+ *
+ * `stale` is set by the list while it cannot be taken for what is happening now (isStale in model/connection.js). A
+ * running or queued download then shows what it had: its progress, and its buttons, since the daemon is the one to
+ * refuse; but no speed and no time left, which would claim it goes on, and it looks muted with a dashed edge. */
 import React, { useState } from "react";
 import { useDispatch } from "react-redux";
 import FileIcon from "./FileIcon";
@@ -33,7 +37,7 @@ function ActionButton({ label, name, danger, disabled, onClick }) {
   );
 }
 
-export default function DownloadItem({ dl }) {
+export default function DownloadItem({ dl, stale = false }) {
   const dispatch = useDispatch();
   const [expanded, setExpanded] = useState(false);
   const [asking, setAsking]     = useState(false); /* the confirmation of "remove" is open */
@@ -57,11 +61,14 @@ export default function DownloadItem({ dl }) {
   const failed   = dl.state === State.FAILED;
   const complete = dl.state === State.COMPLETE;
   const primary  = PRIMARY[dl.state];
+  /* A paused, failed or finished download stays as it is until someone acts, so only these two can be out of date. */
+  const unsure   = stale && (running || dl.state === State.QUEUED);
+  const edge     = expanded ? "rgba(74,244,138,0.25)" : unsure ? "var(--text-dim)" : "var(--border)";
   const detailsId = `details-${dl.id}`;
 
   return (
-    <div data-testid={`download-${dl.id}`} style={{
-      background:"var(--bg-panel)",border:`1px solid ${expanded?"rgba(74,244,138,0.25)":"var(--border)"}`,
+    <div data-testid={`download-${dl.id}`} data-stale={unsure ? "true" : undefined} style={{
+      background:"var(--bg-panel)",borderWidth:1,borderStyle:unsure?"dashed":"solid",borderColor:edge,
       borderRadius:8,padding:"14px 16px",marginBottom:8}}>
       <div style={{display:"flex",alignItems:"center",gap:12}}>
         <FileIcon type={dl.type} />
@@ -73,17 +80,17 @@ export default function DownloadItem({ dl }) {
               {dl.name}
             </button>
             <div style={{display:"flex",gap:8,alignItems:"center",flexShrink:0}}>
-              <StatusBadge state={dl.state} />
+              <StatusBadge state={dl.state} muted={unsure} />
               <span style={{fontSize:10,color:"var(--text-dim)"}}>{dl.totalSize>0?formatBytes(dl.totalSize):"size unknown"}</span>
             </div>
           </div>
-          <SegmentBar pct={pct} segments={dl.segments} state={dl.state} label={`${dl.name} progress`} />
+          <SegmentBar pct={pct} segments={dl.segments} state={dl.state} muted={unsure} label={`${dl.name} progress`} />
           <div style={{display:"flex",justifyContent:"space-between",marginTop:4,gap:12}}>
-            <span style={{fontSize:9,color:failed?"var(--red)":"var(--green)",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>
-              {running?formatSpeed(dl.speedBps):failed?(dl.error||"failed"):dl.state}
+            <span style={{fontSize:9,color:failed?"var(--red)":unsure?"var(--text-dim)":"var(--green)",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>
+              {unsure?"no live data":running?formatSpeed(dl.speedBps):failed?(dl.error||"failed"):dl.state}
             </span>
             <span style={{fontSize:9,color:"var(--text-dim)",flexShrink:0}}>
-              {running&&dl.etaSeconds!==null?`${formatEta(dl.etaSeconds)} left · `:""}{pct}%
+              {running&&!unsure&&dl.etaSeconds!==null?`${formatEta(dl.etaSeconds)} left · `:""}{pct}%
             </span>
           </div>
         </div>

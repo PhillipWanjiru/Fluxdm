@@ -1,22 +1,27 @@
 import React from "react";
-import { render, screen, within } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Provider } from "react-redux";
 import { makeStore } from "../../store";
 import DownloadList from "./DownloadList";
+import { coreChanged, linkChanged } from "../../store/connectionSlice";
 import { received } from "../../store/downloadsSlice";
+import { Link } from "../../model/connection";
 import { fromDaemon } from "../../model/downloads";
 import { daemonList } from "../../testing/fixtures";
 
-/* The list shows what is in the store; filling it is the live sync's job (store/liveSync.js). */
-function renderList(downloads = daemonList().map(fromDaemon)) {
+/* The list shows what is in the store; filling it is the live sync's job (store/liveSync.js). The link is live
+ * unless a test says otherwise, because what a stale list shows is not what is under test in most of them. */
+function renderList(downloads = daemonList().map(fromDaemon), link = Link.LIVE) {
   const store = makeStore();
   store.dispatch(received(downloads));
-  return render(
+  store.dispatch(linkChanged(link));
+  const utils = render(
     <Provider store={store}>
       <DownloadList />
     </Provider>
   );
+  return { ...utils, store, dispatch: (action) => act(() => void store.dispatch(action)) };
 }
 
 const tab = (name) => screen.getByRole("button", { name: new RegExp(`^${name}\\s*\\d+$`, "i") });
@@ -96,5 +101,83 @@ describe("the downloads list", () => {
     // download 1 runs at 100 B/s; the paused one (which the active tab also shows) does not count
     expect(screen.getByText("↓ 100 B/s")).toBeInTheDocument();
     expect(screen.getByRole("img", { name: "Combined download speed over the last minute" })).toBeInTheDocument();
+  });
+});
+
+describe("while what it shows may be out of date", () => {
+  const row = (id) => screen.getByTestId(`download-${id}`);
+
+  test.each([
+    ["not connected", Link.OFFLINE],
+    ["connecting", Link.CONNECTING],
+    ["refused", Link.UNAUTHORIZED],
+  ])("a running download says it has no live data, not its speed, when the feed is %s", async (_what, link) => {
+    renderList(undefined, link);
+    const running = await screen.findByTestId("download-1");
+    expect(within(running).getByText("no live data")).toBeInTheDocument();
+    expect(within(running).queryByText("100 B/s")).not.toBeInTheDocument();
+    expect(within(running).queryByText(/left/)).not.toBeInTheDocument();
+  });
+
+  test("it keeps the progress it had and its buttons, which the daemon is left to refuse", async () => {
+    renderList(undefined, Link.OFFLINE);
+    const running = await screen.findByTestId("download-1");
+    expect(within(running).getByText("25%")).toBeInTheDocument();
+    expect(within(running).getByRole("progressbar")).toHaveAttribute("aria-valuenow", "25");
+    expect(within(running).getByRole("button", { name: "Pause a.iso" })).toBeEnabled();
+    expect(within(running).getByRole("button", { name: "Remove a.iso" })).toBeEnabled();
+  });
+
+  test("a queued one says so too, and a paused one is as it was", async () => {
+    renderList(undefined, Link.OFFLINE);
+    await screen.findByTestId("download-1");
+
+    const paused = row(2);
+    expect(within(paused).getByText("paused")).toBeInTheDocument();
+    expect(paused).not.toHaveAttribute("data-stale");
+
+    await userEvent.setup().click(tab("queued"));
+    expect(within(row(3)).getByText("no live data")).toBeInTheDocument();
+    expect(row(3)).toHaveAttribute("data-stale", "true");
+  });
+
+  test("finished and failed ones are as they were", async () => {
+    renderList(undefined, Link.OFFLINE);
+    const user = userEvent.setup();
+    await screen.findByTestId("download-1");
+    await user.click(tab("complete"));
+    expect(within(row(4)).getByText("complete")).toBeInTheDocument();
+    expect(row(4)).not.toHaveAttribute("data-stale");
+
+    await user.click(tab("failed"));
+    expect(within(row(5)).getByText("connection reset by peer")).toBeInTheDocument();
+    expect(row(5)).not.toHaveAttribute("data-stale");
+  });
+
+  test("the speed above the graph is a dash", async () => {
+    renderList(undefined, Link.OFFLINE);
+    expect(await screen.findByText("↓ —")).toBeInTheDocument();
+    expect(screen.queryByText("↓ 100 B/s")).not.toBeInTheDocument();
+  });
+
+  test("the daemon having lost its core does the same while the feed is live", async () => {
+    const { dispatch } = renderList();
+    expect(await screen.findByText("↓ 100 B/s")).toBeInTheDocument();
+
+    dispatch(coreChanged({ up: false, reason: "ipc closed" }));
+    expect(screen.getByText("↓ —")).toBeInTheDocument();
+    expect(within(row(1)).getByText("no live data")).toBeInTheDocument();
+  });
+
+  test("everything returns with the link", async () => {
+    const { dispatch } = renderList(undefined, Link.OFFLINE);
+    await screen.findByText("↓ —");
+
+    dispatch(linkChanged(Link.LIVE));
+    expect(screen.getByText("↓ 100 B/s")).toBeInTheDocument();
+    expect(within(row(1)).getByText("100 B/s")).toBeInTheDocument();
+    expect(within(row(1)).getByText(/8s left/)).toBeInTheDocument();
+    expect(within(row(1)).queryByText("no live data")).not.toBeInTheDocument();
+    expect(row(1)).not.toHaveAttribute("data-stale");
   });
 });
