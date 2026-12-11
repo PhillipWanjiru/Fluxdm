@@ -62,6 +62,26 @@ describe("the downloads list", () => {
     expect(tab("failed")).toHaveTextContent("1");
   });
 
+  test("offers its four views as a named group of toggle buttons, the one on saying so", async () => {
+    renderList();
+    const group = await screen.findByRole("group", { name: "Show downloads that are" });
+    const names = within(group).getAllByRole("button").map((button) => button.textContent.replace(/\d+$/, ""));
+    expect(names).toEqual(["active", "queued", "complete", "failed"]);
+
+    const pressed = () => within(group).getAllByRole("button", { pressed: true }).map((button) => button.textContent.replace(/\d+$/, ""));
+    expect(pressed()).toEqual(["active"]);
+
+    await userEvent.setup().click(tab("failed"));
+    expect(pressed()).toEqual(["failed"]);
+    expect(tab("active")).toHaveAttribute("aria-pressed", "false");
+  });
+
+  test("its view buttons never submit a form they are placed in", async () => {
+    renderList();
+    const group = await screen.findByRole("group", { name: "Show downloads that are" });
+    for (const button of within(group).getAllByRole("button")) expect(button).toHaveAttribute("type", "button");
+  });
+
   test("says so when there is nothing to show", async () => {
     renderList([]);
     expect(await screen.findByText("NO DOWNLOADS IN THIS VIEW")).toBeInTheDocument();

@@ -8,6 +8,7 @@ import { limitToKb, parseLimit } from "../../model/bandwidth";
 import { formatSpeed } from "../../model/format";
 import { loadLimit, saveLimit } from "../../store/bandwidthActions";
 import { selectLimitBps } from "../../store/bandwidthSlice";
+import { fieldEdge } from "../Shared/fieldEdge";
 
 export default function GlobalLimit() {
   const dispatch = useDispatch();
@@ -64,7 +65,7 @@ export default function GlobalLimit() {
           value={typed ? draft : known ? String(limitToKb(limit)) : ""} placeholder={known ? "" : "—"}
           disabled={!known || busy} onChange={(e) => edit(e.target.value)}
           aria-invalid={invalid} aria-describedby="global-limit-help"
-          style={{flex:1,background:"var(--bg-panel)",border:`1px solid ${invalid?"var(--red)":"var(--border)"}`,borderRadius:6,padding:"9px 12px",color:"#fff",fontFamily:"monospace",fontSize:12,outline:"none",minWidth:0}} />
+          style={{flex:1,background:"var(--bg-panel)",border:fieldEdge(invalid),borderRadius:6,padding:"9px 12px",color:"#fff",fontFamily:"monospace",fontSize:12,minWidth:0}} />
         <button type="submit" disabled={!canApply}
           style={{padding:"0 18px",background:canApply?"rgba(74,244,138,0.1)":"var(--bg-panel)",border:`1px solid ${canApply?"var(--green)":"var(--border)"}`,borderRadius:6,color:canApply?"var(--green)":"var(--text-dim)",fontSize:11,fontWeight:700,letterSpacing:1,cursor:canApply?"pointer":"default",fontFamily:"monospace"}}>
           {busy ? "APPLYING…" : "APPLY"}

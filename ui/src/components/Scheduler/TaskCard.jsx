@@ -5,7 +5,8 @@ import React from "react";
 import { Phase, describeRepeat, formatWhen, phaseOf } from "../../model/tasks";
 import { formatEta } from "../../model/format";
 
-const BADGE = {
+/* The label of a phase is read, so it needs 4.5:1 on the badge's own background. */
+export const PHASE_BADGES = {
   [Phase.WAITING]: { label: "WAITING", color: "#4af48a", bg: "#0a1f12" },
   [Phase.DUE]: { label: "DUE", color: "#f4c44a", bg: "#1f1a0a" },
   [Phase.FINISHED]: { label: "FINISHED", color: "#888", bg: "#1a1a1a" },
@@ -20,7 +21,7 @@ function timeLine(task, phase, nowSecs) {
 
 export default function TaskCard({ task, download, nowSecs, busy = false, onDelete }) {
   const phase = phaseOf(task, nowSecs);
-  const badge = BADGE[phase];
+  const badge = PHASE_BADGES[phase];
   const name = download ? download.name : `Download #${task.downloadId}`;
   const repeats = task.repeatSecs > 0;
 

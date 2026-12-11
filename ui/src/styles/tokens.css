@@ -1,6 +1,15 @@
+/* FluxDM: the colours of the interface, written once.
+ * What is drawn in them has to meet WCAG 2.1 AA: 4.5:1 for text, 3:1 for what has to be seen to use the interface
+ * (the edge of a field, the focus ring, a progress bar on its track). styles/colours.test.js reads this file and
+ * fails when a pair falls short. */
 :root {
-  --bg-base:#0a0a0a;--bg-panel:#0d0d0d;--bg-hover:#141414;--border:#1a1a1a;
-  --text-main:#ccc;--text-dim:#666;--green:#4af48a;--blue:#4ab3f4;
+  --bg-base:#0a0a0a;--bg-panel:#0d0d0d;--bg-hover:#141414;--bg-dialog:#111;
+  --border:#1a1a1a;
+  /* The edge of a form field. --border is a hairline between panels (1.1:1 on them); a field has to be found. */
+  --border-control:#707070;
+  --text-main:#ccc;--text-dim:#8a8a8a;--green:#4af48a;--blue:#4ab3f4;
   --amber:#f4c44a;--red:#f44a4a;--purple:#9a8af4;
+  /* The ring round whatever the keyboard has reached (global.css). */
+  --focus:#4ab3f4;
   --font-mono:"JetBrains Mono","Fira Code",monospace;
 }

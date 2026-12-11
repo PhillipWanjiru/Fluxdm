@@ -9,10 +9,11 @@ import { start } from "../../api/downloads";
 import { useSettings } from "../../hooks/useSettings";
 import { upserted } from "../../store/downloadsSlice";
 import Modal from "../Shared/Modal";
+import { fieldEdge } from "../Shared/fieldEdge";
 import { SEGMENT_CHOICES, fileNameFromUrl, joinPath, validateDownload } from "../../model/destination";
 
 const label = {fontSize:10,color:"var(--text-dim)",letterSpacing:1,display:"block",marginBottom:6};
-const field = (bad) => ({width:"100%",background:"#0a0a0a",border:`1px solid ${bad?"var(--red)":"var(--border)"}`,borderRadius:6,padding:"10px 12px",color:"#fff",fontSize:12,fontFamily:"inherit",boxSizing:"border-box",outline:"none"});
+const field = (bad) => ({width:"100%",background:"var(--bg-base)",border:fieldEdge(bad),borderRadius:6,padding:"10px 12px",color:"#fff",fontSize:12,fontFamily:"inherit",boxSizing:"border-box"});
 
 export default function AddDownloadModal({ onClose }) {
   const dispatch = useDispatch();

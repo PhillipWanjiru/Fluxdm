@@ -25,9 +25,9 @@ export default function DownloadList() {
     <div style={{display:"flex",flexDirection:"column",height:"100%"}}>
       {showAdd&&<AddDownloadModal onClose={()=>setShowAdd(false)}/>}
       <div style={{padding:"0 20px",height:52,display:"flex",alignItems:"center",justifyContent:"space-between",borderBottom:"1px solid var(--border)"}}>
-        <div style={{display:"flex",gap:20}}>
+        <div role="group" aria-label="Show downloads that are" style={{display:"flex",gap:20}}>
           {TABS.map(t=>(
-            <button key={t} onClick={()=>setTab(t)} style={{background:"none",border:"none",
+            <button key={t} type="button" onClick={()=>setTab(t)} aria-pressed={tab===t} style={{background:"none",border:"none",
               color:tab===t?"#fff":"var(--text-dim)",fontSize:11,cursor:"pointer",fontFamily:"inherit",
               letterSpacing:1,padding:"0 0 14px",borderBottom:`2px solid ${tab===t?"var(--green)":"transparent"}`,textTransform:"uppercase"}}>
               {t}<span style={{marginLeft:6,color:t==="failed"&&counts.failed>0?"var(--red)":"var(--text-dim)"}}>{counts[t]}</span>

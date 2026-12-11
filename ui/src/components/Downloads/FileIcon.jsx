@@ -1,6 +1,7 @@
 /* FluxDM — Downloads/FileIcon.jsx */
 import React from "react";
-const TYPES = {
+/* The label of an icon is read, so it needs 4.5:1 on the icon's own background. */
+export const FILE_TYPES = {
   iso:     {label:"ISO",bg:"#1a2a3a",color:"#4ab3f4"},
   archive: {label:"ZIP",bg:"#2a1a10",color:"#f4a44a"},
   video:   {label:"VID",bg:"#1a2a1a",color:"#4af48a"},
@@ -9,7 +10,7 @@ const TYPES = {
   default: {label:"FILE",bg:"#1a1a2a",color:"#9a8af4"},
 };
 export default function FileIcon({ type="default" }) {
-  const t = TYPES[type] || TYPES.default;
+  const t = FILE_TYPES[type] || FILE_TYPES.default;
   return (
     <div style={{width:36,height:36,borderRadius:6,background:t.bg,
       display:"flex",alignItems:"center",justifyContent:"center",

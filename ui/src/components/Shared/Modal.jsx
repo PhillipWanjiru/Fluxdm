@@ -162,7 +162,7 @@ export default function Modal({ role = "dialog", labelledBy, describedBy, onClos
         aria-labelledby={labelledBy}
         aria-describedby={describedBy}
         tabIndex={-1}
-        style={{ background: "#111", border: "1px solid var(--border)", borderRadius: radius, padding, width, fontFamily: "monospace", outline: "none" }}
+        style={{ background: "var(--bg-dialog)", border: "1px solid var(--border)", borderRadius: radius, padding, width, fontFamily: "monospace", outline: "none" }}
       >
         {children}
       </div>

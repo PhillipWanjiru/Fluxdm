@@ -1,3 +1,15 @@
 @import "./tokens.css";
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0;}
 body{background:var(--bg-base);color:var(--text-main);font-family:var(--font-mono);font-size:12px;}
+
+/* One ring for everything a keyboard reaches, so that no control has to draw its own (and none hides it).
+ * :focus-visible leaves out what a mouse click focuses, apart from text fields, where it is always wanted. */
+:focus-visible{outline:2px solid var(--focus);outline-offset:2px;}
+
+/* The browser greys a placeholder to a colour of its own choosing, which is under 4.5:1 here. */
+::placeholder{color:var(--text-dim);opacity:1;}
+
+/* Whoever asked their system for less motion gets none: no pulsing, no fades, no bars that slide. */
+@media (prefers-reduced-motion: reduce){
+  *,*::before,*::after{animation:none !important;transition:none !important;}
+}

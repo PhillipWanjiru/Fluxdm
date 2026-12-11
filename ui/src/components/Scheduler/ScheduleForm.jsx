@@ -4,12 +4,13 @@
  * daemon refuses is said above the buttons. */
 import React, { useState } from "react";
 import CalendarPicker from "./CalendarPicker";
+import { fieldEdge } from "../Shared/fieldEdge";
 import { REPEAT_CHOICES, parseLocalTime, toLocalInput, validateTask } from "../../model/tasks";
 
 const label = { fontSize: 10, color: "var(--text-dim)", letterSpacing: 1, display: "block", marginBottom: 6 };
 const field = (bad) => ({
-  width: "100%", background: "#0a0a0a", border: `1px solid ${bad ? "var(--red)" : "var(--border)"}`, borderRadius: 6,
-  padding: "9px 12px", color: "#fff", fontFamily: "monospace", fontSize: 12, outline: "none",
+  width: "100%", background: "var(--bg-base)", border: fieldEdge(bad), borderRadius: 6,
+  padding: "9px 12px", color: "#fff", fontFamily: "monospace", fontSize: 12,
 });
 const hint = (bad) => ({ fontSize: 9, color: bad ? "var(--red)" : "var(--text-dim)", marginTop: 6, minHeight: 11 });
 

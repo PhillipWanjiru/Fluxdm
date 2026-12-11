@@ -259,7 +259,8 @@ describe("when the list is stale", () => {
     setup({ status: 1 }, { stale: true });
     expect(row()).toHaveStyle({ borderStyle: "dashed" });
     expect(within(row()).getByText("RUNNING")).toHaveStyle({ color: "#888" });
-    expect(within(screen.getByRole("progressbar")).getAllByTestId("segment")[0]).toHaveStyle({ backgroundColor: "#555" });
+    // its colour is a token, which jsdom does not keep in a style (styles/colours.test.js reads which one it is)
+    expect(screen.getByRole("progressbar")).toHaveAttribute("data-muted", "true");
   });
 
   test("it looks as before when the list is not stale", () => {
@@ -269,6 +270,7 @@ describe("when the list is stale", () => {
     expect(within(row()).getByText("100 B/s")).toBeInTheDocument();
     expect(within(row()).getByText(/8s left/)).toBeInTheDocument();
     expect(within(row()).getByText("RUNNING")).toHaveStyle({ color: "#4af48a" });
+    expect(screen.getByRole("progressbar")).not.toHaveAttribute("data-muted");
   });
 
   test("its buttons work: the daemon is the one to refuse", async () => {
