@@ -45,4 +45,15 @@ describe("the confirmation dialog", () => {
     expect(screen.getByRole("alertdialog", { name: "Are you sure?" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Confirm" })).toBeInTheDocument();
   });
+
+  test("keeps the focus between its two buttons", async () => {
+    const { user } = setup();
+    expect(screen.getByRole("button", { name: "Cancel" })).toHaveFocus();
+    await user.tab();
+    expect(screen.getByRole("button", { name: "Remove" })).toHaveFocus();
+    await user.tab();
+    expect(screen.getByRole("button", { name: "Cancel" })).toHaveFocus();
+    await user.tab({ shift: true });
+    expect(screen.getByRole("button", { name: "Remove" })).toHaveFocus();
+  });
 });

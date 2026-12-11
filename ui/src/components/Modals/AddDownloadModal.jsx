@@ -1,11 +1,14 @@
 /* FluxDM — Modals/AddDownloadModal.jsx
  * Asks for an address and where to save it. The daemon needs both (POST /api/downloads: url and filePath), and
- * refuses a path that another open download already uses, so what it answers is shown here, not swallowed. */
-import React, { useEffect, useState } from "react";
+ * refuses a path that another open download already uses, so what it answers is shown here, not swallowed. The dialog
+ * itself is Shared/Modal, which is also what keeps Escape and the close button from ending it while a request is on
+ * its way. */
+import React, { useState } from "react";
 import { useDispatch } from "react-redux";
 import { start } from "../../api/downloads";
 import { useSettings } from "../../hooks/useSettings";
 import { upserted } from "../../store/downloadsSlice";
+import Modal from "../Shared/Modal";
 import { SEGMENT_CHOICES, fileNameFromUrl, joinPath, validateDownload } from "../../model/destination";
 
 const label = {fontSize:10,color:"var(--text-dim)",letterSpacing:1,display:"block",marginBottom:6};
@@ -22,12 +25,6 @@ export default function AddDownloadModal({ onClose }) {
   const [tried,setTried]         = useState(false);
   const [busy,setBusy]           = useState(false);
   const [refusal,setRefusal]     = useState("");
-
-  useEffect(() => {
-    const onKey = (e) => { if (e.key === "Escape" && !busy) onClose(); };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [busy, onClose]);
 
   const changeUrl = (value) => {
     setUrl(value); setRefusal("");
@@ -53,12 +50,11 @@ export default function AddDownloadModal({ onClose }) {
   };
 
   return (
-    <div style={{position:"fixed",inset:0,background:"rgba(0,0,0,0.75)",display:"flex",alignItems:"center",justifyContent:"center",zIndex:100}}>
-      <form onSubmit={submit} noValidate role="dialog" aria-modal="true" aria-labelledby="add-title"
-        style={{background:"#111",border:"1px solid var(--border)",borderRadius:12,padding:28,width:520,fontFamily:"monospace"}}>
+    <Modal labelledBy="add-title" onClose={onClose} busy={busy} width={520} radius={12} padding={28}>
+      <form onSubmit={submit} noValidate>
         <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:20}}>
           <span id="add-title" style={{color:"#fff",fontSize:14,fontWeight:700,letterSpacing:1}}>NEW DOWNLOAD</span>
-          <button type="button" onClick={onClose} aria-label="Close" style={{background:"none",border:"none",color:"var(--text-dim)",fontSize:18,cursor:"pointer"}}>×</button>
+          <button type="button" onClick={onClose} disabled={busy} aria-label="Close" style={{background:"none",border:"none",color:"var(--text-dim)",fontSize:18,cursor:busy?"default":"pointer"}}>×</button>
         </div>
 
         <label htmlFor="add-url" style={label}>URL</label>
@@ -92,6 +88,6 @@ export default function AddDownloadModal({ onClose }) {
           <button type="submit" disabled={busy} style={{flex:2,padding:11,background:"rgba(74,244,138,0.1)",border:"1px solid var(--green)",borderRadius:6,color:"var(--green)",fontSize:12,fontWeight:700,cursor:busy?"wait":"pointer",fontFamily:"inherit",letterSpacing:1}}>{busy?"STARTING…":"START DOWNLOAD"}</button>
         </div>
       </form>
-    </div>
+    </Modal>
   );
 }

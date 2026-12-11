@@ -178,6 +178,28 @@ describe("removing", () => {
     expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
     expect(cancel).not.toHaveBeenCalled();
   });
+
+  test("puts the focus back on Remove, whichever way the question is closed", async () => {
+    const { user } = setup({ status: 1 });
+    await user.click(button("Remove a.iso"));
+    expect(screen.getByRole("button", { name: "Cancel" })).toHaveFocus();
+
+    await user.keyboard("{Escape}");
+    expect(button("Remove a.iso")).toHaveFocus();
+
+    await user.click(button("Remove a.iso"));
+    await user.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Cancel" }));
+    expect(button("Remove a.iso")).toHaveFocus();
+  });
+
+  test("shuts the rest of the list out while it asks", async () => {
+    const { user } = setup({ status: 1 });
+    await user.click(button("Remove a.iso"));
+    expect(screen.queryByRole("button", { name: "Pause a.iso" })).not.toBeInTheDocument(); /* hidden from screen readers */
+    expect(screen.getByTestId("download-1")).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    expect(button("Pause a.iso")).toBeEnabled();
+  });
 });
 
 describe("the card", () => {
