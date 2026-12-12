@@ -445,10 +445,12 @@ flowchart LR
 | Folder | Holds |
 |---|---|
 | `src/api/` | One module per daemon resource (`downloads`, `scheduler`, `stats` for health, `live` for the STOMP feed). `client.js` adds the token (read once, and again after a `401`); `errors.js` turns every failure into an `ApiError` with a `kind` and a message that is fit to show. |
-| `src/model/` | Pure functions, tested without React: the daemon's JSON and statuses (0 to 4) to the states the UI shows, validation of a destination, a URL and a schedule, formatting, the decision tree behind the connection banner and the sidebar indicator. |
-| `src/store/` | Redux Toolkit slices (downloads, settings, bandwidth, connection) and `liveSync.js`. |
+| `src/model/` | Pure functions, tested without React: the daemon's JSON and statuses (0 to 4) to the states the UI shows, validation of a destination, a URL and a schedule, formatting, the decision tree behind the connection banner and the sidebar indicator, and the choices of look and what each comes to. |
+| `src/store/` | Redux Toolkit slices (downloads, settings, bandwidth, connection), `liveSync.js`, and `themeSync.js`, which keeps the page's look in step with the setting. |
 | `src/hooks/` | `useLiveSync`, `useBandwidthSync`, `useSettings`, `useSpeedHistory`. |
-| `src/components/` | The three views (Downloads, Scheduler, Settings), the sidebar and the dialogs. |
+| `src/components/` | The three views (Downloads, Scheduler, Settings), the sidebar and the dialogs, and `Shared/`: the modal both dialogs stand on, the error boundary, the toggle group and the table of tones. |
+| `src/styles/` | `tokens.css`, which names every colour once for each look, and `global.css` (the focus ring, the placeholder colour, reduced motion). |
+| `public/` | `index.html`, and `theme-init.js`, which puts the saved look on the page before it is drawn (4.5). |
 | `electron/` | The desktop shell (4.4). |
 
 ### 4.2 Staying in step with the daemon
@@ -490,6 +492,48 @@ it is tested against a stand-in (`npm run test:electron`). The page is treated a
 - **The preload exposes one function.** `window.fluxdm.apiToken()` asks the main process for the contents of the
   token file, and the main process answers only the app's own top-level page (not a frame in it, not another
   address).
+- **It has no developer tools.** `devTools` is off in the window's preferences unless this is a development run
+  (`npm run electron:dev`), so no menu entry, shortcut or call opens them, and they are closed again if they open
+  anyway. The packaged app sets a menu of its own (`menu.js`: quit, edit, zoom, full screen and window roles; the
+  `viewMenu` role is not used, because it brings Reload and Toggle Developer Tools). Started with `--inspect*` or
+  `--remote-debugging-*` (or the one-dash spelling Chromium also reads), it says so and quits before it sets anything
+  up. A packaged app ignores `NODE_ENV=development`: `main.js` tells `launch.js` whether the app is packaged. Node's
+  own inspector and `NODE_OPTIONS` are closed by Electron's fuses, which the packaging has to set
+  ([AUDIT.md](AUDIT.md), H4). To debug the UI, use an ordinary browser against the development server.
+
+### 4.5 Looks, focus and a broken view
+
+**Looks.** The setting is Dark, Light or Match system (`model/theme.js`). Dark is the default, and a kept value that
+is no choice is dark. `store/themeSync.js` puts the look the setting comes to on `<html>` as `data-theme`, follows the
+setting, and, for Match system, follows the computer's `prefers-color-scheme` while the window is open.
+`public/theme-init.js` does the same once, from the saved setting, in the head of the page, so that the first frame
+is already in the right look instead of dark until the interface has run. It is a file of its own, because the
+page's policy allows no inline script, and a test runs it against the app's own decision for every kind of kept
+value.
+
+Every colour is a name in `styles/tokens.css`, with a value for each look (`:root` is dark, `:root[data-theme="light"]`
+is light) and a `color-scheme` for each, so that the browser's own parts (the date picker, the scrollbars) follow.
+`components/Shared/tones.js` makes six tones of them (a text colour, a tint and an edge) for the badges and buttons.
+The tests read the stylesheet and every source file (`styles/colours.test.js`): a colour typed anywhere but
+`tokens.css`, a name that one look lacks, that nothing uses or that is not defined, and a `color-scheme` set anywhere
+else all fail, and so does any pair that is drawn (text on its surface, a tone on its tint, the edge of a field, the
+focus ring, a bar on its track) under WCAG 2.1 AA in either look.
+
+**Focus and motion.** `:focus-visible` draws a ring in the `--focus` colour. Both dialogs stand on `Shared/Modal`: it
+is drawn at the end of `<body>`, everything else in `<body>` is made inert and hidden from screen readers while it is
+open (counted, so a dialog over a dialog keeps the page shut until the last is gone), the focus goes in, wraps and
+returns to what had it, and Escape is answered in one place. Animations and transitions end for whoever has asked the
+system for reduced motion.
+
+**A broken view.** Each view has an error boundary, and one surrounds the app (`Root.jsx`). A component that throws
+while rendering is replaced by an alert that names the view and shows the message, with Try again and Reload window;
+the sidebar and the other views stay usable, and the packaged app has no developer tools to show why. Errors outside
+rendering (event handlers, promises nobody awaits) are not caught by React, and not by this.
+
+**A lost daemon.** While the live feed is down, or the daemon says its core is, the list is stale (`isStale` in
+`model/connection.js`): running and queued rows say "no live data" in place of a speed, are drawn dashed and muted
+and show no time left, and the speed in the sidebar and in the graph reads zero. Everything returns with the link;
+the downloads in the store are never touched.
 
 ## 5. Failure handling
 

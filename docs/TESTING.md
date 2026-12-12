@@ -176,9 +176,9 @@ Four commands in `ui/`, all run by the `ui` job in CI. None needs Electron's bin
 
 | Command | What it checks |
 |---|---|
-| `npm run lint` | ESLint over the sources, the tests and `electron/`, with no warnings allowed |
-| `npm test -- --watchAll=false` | The Jest suites (jsdom, React Testing Library): 405 tests in 35 suites |
-| `npm run test:electron` | The Electron shell's rules with `node --test`: 50 tests against a stand-in for Electron |
+| `npm run lint` | ESLint over the sources, the tests, `electron/` and `public/`, with no warnings allowed |
+| `npm test -- --watchAll=false` | The Jest suites (jsdom, React Testing Library): 930 tests in 50 suites |
+| `npm run test:electron` | The Electron shell's rules with `node --test`: 72 tests against a stand-in for Electron |
 | `npm run build` | The production build, which treats lint warnings as errors (`CI=true`) |
 
 **What the Jest tests stand on.** The pure model (the daemon's JSON and statuses to UI state, validation,
@@ -186,6 +186,17 @@ formatting, the connection decisions); the store, including the live-sync algori
 feed with duplicated, late and missing events, reconnects and failed snapshots; and the components, queried the
 way a person uses them (roles, labels and text, not markup), with the API modules mocked wherever a component
 calls the daemon. Time is injected, or faked only where a test is about polling.
+
+**What the colour tests read.** jsdom cannot resolve `var(--x)`, so a test cannot ask a component what colour it
+drew. Instead `styles/colours.test.js` reads the stylesheet and every source file. It parses `tokens.css` and
+resolves each name for both looks; checks every pair that is drawn (text on each surface, each tone on its tint, the
+edge of a field, the focus ring, a bar on its track, the text on the green button) against WCAG 2.1 AA, 4.5 : 1 for
+text and 3 : 1 for the rest; and scans the sources for a colour typed outside `tokens.css`, a name that is used and
+not defined or defined and not used, a colour made by adding digits to a name (which is no colour once the name is a
+variable), a `color-scheme` set anywhere else, and an `outline` that hides the focus ring. Each scan has a test of
+its own pattern, so it is known to find what it looks for. `themeInit.test.js` runs `public/theme-init.js` and
+the app's own decision side by side for every kind of kept value, and `index.test.js` checks that the look is on the
+page before the first render.
 
 **What the Electron tests stand on.** `shell.js` takes Electron as an argument, so the tests hand it a stand-in
 that records what it is asked to do and then call the callbacks it registered, as Electron would: the window's
@@ -197,10 +208,11 @@ backslash, NUL, bad escapes) that must never reach outside the build directory.
 **How those tests were validated.** Passing tests only matter if they can fail, so each rule of the shell is broken
 on purpose, one at a time, in a copy of `ui/electron`, and the tests have to notice: the policy's directives, who
 counts as the app's own page, which paths are refused, the window's switches, who is given the token, what the
-preload exposes. [`tests/mutation_electron.py`](../tests/mutation_electron.py) does it: 72 changes, about three
-minutes. It is not part of CI, because every entry quotes the source it changes, so after a refactor it says which
-entries no longer apply. 71 are caught. The 72nd is a second check on the resolved path that no input can reach,
-because the first already refuses every spelling; it stays as defence in depth. When the script reports a
+preload exposes, what counts as a debugging switch, and when the app counts as packaged.
+[`tests/mutation_electron.py`](../tests/mutation_electron.py) does it: 105 changes, about a minute. It is not part of
+CI, because every entry quotes the source it changes, so after a refactor it says which entries no longer apply. 104
+are caught. The other is a second check on the resolved path that no input can reach, because the first already
+refuses every spelling; it stays as defence in depth. When the script reports a
 survivor, that rule has no test: write one. The first run reported four, and those tests are in the suite.
 
 **What is not covered, and how it was checked instead.**

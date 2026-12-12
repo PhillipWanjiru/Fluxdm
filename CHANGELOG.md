@@ -31,9 +31,9 @@ contain incompatible changes; they are listed under **Changed** or **Removed** a
   at a time, once or repeating) and Settings (the daemon's global speed limit). The sidebar shows the real total
   speed and the daemon's health, and a banner says when the daemon or its core is gone.
 - `npm run lint` (ESLint, no warnings allowed; CI runs it) and `npm run test:electron` (the Electron shell's rules
-  against a stand-in for Electron). 405 Jest tests and 50 shell tests; the CI `ui` job runs both, with the
+  against a stand-in for Electron). 930 Jest tests and 72 shell tests; the CI `ui` job runs both, with the
   production build. `tests/mutation_electron.py` breaks the shell's rules one at a time and checks that a test
-  notices (72 changes; not part of CI).
+  notices (105 changes; not part of CI).
 - **An audit of every phase** ([docs/AUDIT.md](docs/AUDIT.md)): for each phase, what the plan asked for, what
   exists, how it was checked, what was fixed and what is left; the plan for the hardening, refactoring and
   optimisation pass that follows the last phase; seven decisions for the maintainer; and a register of 48 open
@@ -57,6 +57,26 @@ contain incompatible changes; they are listed under **Changed** or **Removed** a
   and the whole suite can be run with every test server keeping connections alive (`FLUXTEST_KEEPALIVE=1`); the C
   unit suites gain 208 checks, for the pool (over real sockets and from several threads), the `Keep-Alive` header and
   what a connection learns from a response head.
+- **A light theme.** Settings, Appearance offers Dark, Light and Match system (the look the computer is set to,
+  followed while the app is open). The choice is kept with the other settings, and a kept value that is no choice
+  starts dark. Every colour of the interface is a name in `styles/tokens.css` with a value for each look, and
+  `public/theme-init.js` puts the saved look on the page before its first frame, so a window left on Light does not
+  start dark. The tests read the stylesheet and every source file: they fail for a colour typed anywhere else, a name
+  that one look lacks, and any pair that is drawn (text on its surface, a tone on its tint, the edge of a field,
+  the focus ring) under WCAG 2.1 AA in either look.
+- **An alert in place of an empty window when a view breaks.** Each view has an error boundary, and one surrounds the
+  app. A component that throws while rendering is replaced by an alert that names the view and shows the message,
+  with Try again and Reload window; the sidebar and the other views stay usable.
+- **Rows go stale when the daemon is lost.** While the live feed is down, or the daemon says its core is, running and
+  queued downloads say "no live data" in place of a speed, are drawn dashed and muted, and show no time left; the
+  speed in the sidebar and in the graph reads zero. They used to keep the last speeds as if they were live. Paused,
+  failed and finished rows are not marked.
+- **One dialog under both dialogs** (`Shared/Modal`): it is drawn at the end of `<body>`, the page behind it is made
+  inert and hidden from screen readers, Tab wraps inside it, the focus returns to what had it, and Escape is answered
+  in one place. The new-download dialog's close button now waits for the daemon's answer, as Cancel and Escape did.
+- **A visible keyboard focus.** `:focus-visible` draws a ring; fields have an edge that reaches 3 : 1; dim text is
+  5.3 : 1 or more (it was about 3.5 : 1); animations and transitions end for whoever has asked the system for
+  reduced motion.
 
 ### Changed
 
@@ -80,6 +100,9 @@ contain incompatible changes; they are listed under **Changed** or **Removed** a
   channels are gone; nothing used them.
 - `npm run electron:dev` sets `NODE_ENV=development` for Electron. It used to load the production build while it
   waited for the dev server; now it shows the dev server, and ends it when the window closes.
+- The segment counts in Settings and in the new-download dialog are one component (`ToggleGroup`), a named group of
+  buttons that say which is on, instead of two rows made by hand.
+- `npm run lint` covers `public/` as well.
 
 ### Removed
 
@@ -91,9 +114,24 @@ contain incompatible changes; they are listed under **Changed** or **Removed** a
   forwarded to (`grabber/`: FastAPI and yt-dlp), together with the daemon's `GrabberController`,
   `GrabberService` and `PythonBridge`. The endpoints are gone (`404`). The service was a prototype that the
   daemon never started, and the log section `[grabber]` of `config/logging.conf` went with it.
+- **BREAKING, for anyone who used them:** the developer tools of the packaged desktop app. No menu entry or shortcut
+  opens them, the window has them switched off, and a packaged app started with a debugging switch (`--inspect*`,
+  `--remote-debugging-*`) says so and quits. A packaged app also ignores `NODE_ENV=development`. Debug the UI in an
+  ordinary browser against `npm start`; `npm run electron:dev` keeps Electron's menu and tools.
+- Code nothing used: `electron/tray.js` (nothing created a tray), the shared components `Button`, `Tooltip` and
+  `ProgressBar`, the stylesheet `styles/animations.css`, and three API wrappers that only tests called (`getOne` and
+  `setLimit` in `api/downloads.js`, `getStats` in `api/stats.js`). The daemon's endpoints stay.
 
 ### Fixed
 
+- **A file whose name ends in `.constructor` or `.__proto__` was given a function or an object as its type.** The type
+  was looked up in a plain object, which answers for what every object has; a server chooses the name of the file
+  it sends. The icon survived by luck. The lookup is a `Map` now, and `FileIcon`'s own table, which drew an empty icon
+  for the string `constructor`, answers only for its own entries.
+- **The borders of a download's action buttons were not drawn.** They were written as a colour with two digits added
+  (`${color}55`), which is no colour once the colour is a CSS variable, so the browser dropped the whole border.
+  Each tone has an edge of its own now.
+- **The SCHEDULE button sat directly on the hint text under the form's fields.** It has space above it now.
 - **A download from a server that cannot resume no longer retries for ever.** Such a server can only stream from
   the first byte, so when it breaks the stream the core starts again from zero. It counted every attempt that got
   16 KiB in as progress and refilled the segment's eight retries each time, so a server that always cut the stream

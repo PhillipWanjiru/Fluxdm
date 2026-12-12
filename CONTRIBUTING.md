@@ -156,7 +156,7 @@ A change is not finished until its tests are. See [docs/TESTING.md](docs/TESTING
   `tests/java/stubs/` so the harness still compiles it.
 
 **JavaScript (ui)**
-- ESLint with no warnings allowed (`npm run lint`, over `src/` and `electron/`); CI runs it before the tests.
+- ESLint with no warnings allowed (`npm run lint`, over `src/`, `electron/` and `public/`); CI runs it before the tests.
 - The daemon's wire format (field names, status codes, event shapes) is handled in `src/model/` and
   `src/api/`. Components get models, never raw JSON, and a failed call reaches them as an `ApiError` whose
   message can be shown as it is.

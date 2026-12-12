@@ -340,8 +340,8 @@ replaced by modules named otherwise and tested: `store/statsSlice.js` (totals ar
 `hooks/useWebSocket.js` (`api/live.js`, `store/liveSync.js` and `hooks/useLiveSync.js`), `hooks/useDownloads.js`
 (selectors in `store/downloadsSlice.js`), `hooks/useSpeedData.js` (`hooks/useSpeedHistory.js`) and `main.jsx`
 (`index.js`). The milestone is met except for the video flow. Settings has a global speed limit, a default
-download folder and a default segment count; the Appearance tab is a placeholder that says "more themes coming in
-Phase 5" (P5-04).
+download folder and a default segment count; the Appearance tab was a placeholder that said "more themes coming in
+Phase 5" (P5-04), and is now a choice of Dark, Light or Match system (fixed on `feat/shell-ui`).
 
 **Checked.**
 
@@ -367,19 +367,25 @@ Phase 5" (P5-04).
    now asserts what does not depend on timing. With the retry delay forced to 1 ms the old assertion failed 150 of
    150 times and the new one passed 150 of 150.
 
-**Found and left.**
+**Found and left.** Electron and the toolchain (P5-01, P5-02), the inline styles (P5-06) and the categories (P5-05,
+P3-03) are open still. The rest was open when the audit was written and is fixed since, on `feat/shell-ui`.
 
 - Electron 29 is out of support, and so is the toolchain that builds the UI (`react-scripts`) (P5-01, P5-02).
-- There is no React error boundary: an exception while rendering, from whatever cause, blanks the window and
-  nothing offers a reload (P5-03).
-- The categories sidebar (`CategoryList.jsx`), `tray.js` and three API wrappers are unused; the `categories` feature
-  exists in the daemon's model, the SQL seeds and the sidebar, and nowhere as a working feature (P5-05).
-- Styling lives in long inline `style` props; the colour tokens are CSS variables but the layout is not (P5-06).
-- Also listed in the ROADMAP's audit candidates: the default menu with Developer Tools, contrast of dim text, one
-  shared modal with a focus trap, stale rows when the daemon is lost.
+- There was no React error boundary: an exception while rendering, from whatever cause, blanked the window and
+  nothing offered a reload (P5-03). Each view has one now, and one surrounds the app. Errors outside rendering (event
+  handlers, promises nobody awaits) are not caught by React, and not by this.
+- `tray.js` and three API wrappers were unused, and so were three shared components (`Button`, `Tooltip` and
+  `ProgressBar`, found while looking) and a stylesheet (`animations.css`): all are removed (P5-05). The categories
+  sidebar (`CategoryList.jsx`) is still an empty stub; the `categories` feature exists in the daemon's model, the SQL
+  seeds and the sidebar, and nowhere as a working feature. It is to be built, not deleted (decision 4).
+- Styling lives in long inline `style` props (P5-06). That stays open, but the colours are no longer in them: each is a
+  name in `tokens.css` with a value for each look, and a test fails for a colour typed anywhere else.
+- Also listed in the ROADMAP's audit candidates, and fixed: the default menu with Developer Tools (the packaged app
+  has none: P5-08), contrast of dim text (every pair that is drawn is tested at AA in both looks: P5-07), one shared
+  modal with a focus trap and a focus return (P5-07), and stale rows when the daemon is lost (P5-12).
 
-**Left to do in this phase.** The items above; an end-to-end job that starts the built daemon and drives the built
-page; a folder picker; a packaged build with an icon.
+**Left to do in this phase.** The items above that are open; an end-to-end job that starts the built daemon and
+drives the built page; a folder picker; a packaged build with an icon.
 
 ## Phase 6: the browser extension
 
@@ -447,13 +453,13 @@ messages did (fixed). The resume file did (fixed). The daemon logs core messages
 so it is clean now. The daemon's database stores the URL as given (P3-06). The UI shows the host of a download, not
 the address.
 
-**Defaults that suit development and not a release.** `DEBUG` logging, `ddl-auto=update`, a core path under one
-person's desktop, and an Electron menu with Developer Tools.
+**Defaults that suit development and not a release.** `DEBUG` logging, `ddl-auto=update` and a core path under one
+person's desktop. (An Electron menu with Developer Tools was a fourth; the packaged app has none now.)
 
 **Stubs, placeholders and dead code, in one list.** `model/Category`, the `categories` SQL and
-`CategoryList.jsx`; the SQL under `db/` and `schema.sql` in the daemon's resources; `electron/tray.js`; three API
-wrappers; `AppearanceSettings`; three one-line files in the extension; the engine layer as a whole until it is
-used.
+`CategoryList.jsx`; the SQL under `db/` and `schema.sql` in the daemon's resources; three one-line files in the
+extension; the engine layer as a whole until it is used. (`electron/tray.js`, three API wrappers, the placeholder
+`AppearanceSettings` and, found later, three shared components and a stylesheet were on the list and are gone.)
 
 **What the CI does not yet do.** Build or install a release; run a fuzzer; measure coverage; run `clang-tidy`,
 `cppcheck`, SpotBugs, a Python linter or `npm audit`; check dependencies for advisories on the Java side; pin its
@@ -500,7 +506,7 @@ ships), the engine's fate is decided, and the install works on a clean machine. 
 | H1 | Commit the fuzz harnesses as `tests/fuzz/`: libFuzzer targets for the URL parser, redirect resolution, response head, chunk decoder, IPC frame decoder, resume loader, bencode, `Content-Disposition` and the native host's framing, and, once they exist, HLS and DASH manifests (the largest new untrusted input, XML included). Seed corpora. The hostile-server run as a test of liveness as well as of safety: every download against any server ends within a stated bound (that is how the retry-forever defect was found, by 8 downloads out of 600 that did not). A 60-second smoke run per pull request and a longer nightly run. | Every target runs an hour without a finding before each release; a crash or a download that does not end fails CI |
 | H2 | Static gates in CI: `clang-tidy` with a curated check list, `cppcheck`, `-Wconversion` where practical, `-Xlint:all -Werror` and SpotBugs with FindSecBugs for Java, ESLint's security rules for JS, `ruff` and `bandit` for the native host. Sanitizers on the engine too. | Zero warnings with the chosen set; every suppression carries a reason |
 | H3 | Supply chain: `npm audit --omit=dev --audit-level=high` as a gate, with Electron counted as well, since it ships although it is a development dependency; OWASP dependency-check for the Maven side; Dependabot or Renovate; actions pinned by commit; lockfiles verified; install scripts restricted to an allow-list when the npm in use can (of the 1,423 packages in the lockfile only Electron's is needed); an SBOM per release. | No known high or critical advisory in anything that ships; updates arrive as pull requests |
-| H4 | Electron: a supported major; fuses set (`RunAsNode` off, `OnlyLoadAppFromAsar` on, ASAR integrity on); `sandbox`, `contextIsolation` and the CSP asserted by the shell's tests; a menu without Developer Tools in a packaged build. | The shell's mutation test passes against the new Electron |
+| H4 | Electron: a supported major; fuses set (`RunAsNode` off, `OnlyLoadAppFromAsar` on, ASAR integrity on); `sandbox`, `contextIsolation` and the CSP asserted by the shell's tests; a menu without Developer Tools in a packaged build (**done** on `feat/shell-ui`: no menu entry, shortcut or call opens them, and the app quits when it is started with a debugging switch). | The shell's mutation test passes against the new Electron |
 | H5 | Daemon: `INFO` by default with a log filter that redacts URLs; Flyway migrations and `ddl-auto=validate`; a decided policy for credentials in URLs; request, frame and connection limits; STOMP heartbeats and a message size limit; security headers on API responses; a clean stop of the core on shutdown. | `ApiSecurityTest` and `smoke_api.sh` cover each |
 | H6 | Core: the hardening flags stated in the Makefile (`-fPIE -pie`, `-Wl,-z,relro,-z,now`, `-D_FORTIFY_SOURCE=3` where the compiler has it) and checked on the built binary in CI; `PR_SET_NO_NEW_PRIVS`; an optional seccomp allow-list; limits on downloads, segments and open files; free-space checks before `fallocate`. **Done** on `feat/core-protocol`, with one change: the filter is a deny-list of the calls a downloader never makes, not an allow-list, because an allow-list breaks on the first libc or kernel that makes a call nobody listed ([SECURITY.md](../SECURITY.md)). | `checksec`-style check green in CI |
 | H7 | Failure injection: kill each part at random moments and check recovery and file integrity; disk full (`ENOSPC`), short writes and `EIO` through a preload shim; clock jumps; a missing or read-only download directory. | A nightly chaos job passes |
@@ -578,7 +584,7 @@ where two choices are both safe, take the one that can be undone.
 | 4 | Categories | Implement them | The maintainer asked for them to be explained before any were deleted. A category is a name, a default folder and a list of file extensions, the way other download managers file what they fetch. Today it is a stub component that renders an empty `div`, an entity nothing uses, a table, a migration and seed rows. Implemented, a download with no category behaves exactly as it does now, and deleting the pieces later is one commit, so the choice costs nothing to undo. P3-03 and the first half of P5-05 become that feature. |
 | 5 | Credentials in URLs | Kept as given in the daemon's database | The database lives in a directory only its user can enter and is created readable by its user alone (to do, with the daemon's defaults). A password is never returned by the API, sent in an event, written to a log or shown in an error message, and each of those exits gets a test (to do, P3-06). |
 | 6 | Browsers | Chromium-family browsers and Firefox | A manifest and a test for each; the hand-off is the same code (P6-04). |
-| 7 | Developer Tools | None in the packaged app | No menu entry or shortcut opens them, and the shell refuses `openDevTools`. The UI is debugged in an ordinary browser against the development server (P5-08). |
+| 7 | Developer Tools | None in the packaged app | No menu entry or shortcut opens them, and the shell refuses `openDevTools`. The UI is debugged in an ordinary browser against the development server (P5-08). Done, on `feat/shell-ui`. |
 
 Three more were settled in the same answer: the connection pool is used, so requests stop sending
 `Connection: close` and a download reuses its connections (P1-01); absolute redirect targets are cleaned like
@@ -620,16 +626,16 @@ two, L a week or more.
 | P4-01 | 1.0 | L | open | The whole capture build order (ROADMAP 3, 4, 5) and its measurements |
 | P5-01 | Blocker | L | open | Electron 29 is out of support; recharts 2 is deprecated (move to 3) |
 | P5-02 | 1.0 | L | open | `react-scripts` is unmaintained and carries 35 of the 37 packages `npm audit` flags, all build and test tools: move to Vite |
-| P5-03 | 1.0 | S | open | No React error boundary |
-| P5-04 | Polish | S | open | The Appearance tab is a placeholder that mentions "Phase 5" |
-| P5-05 | Polish | S | open | Unused: `CategoryList.jsx`, `tray.js`, three API wrappers |
-| P5-06 | Polish | M | open | Styles are inline in the JSX |
-| P5-07 | Polish | M | open | Contrast of dim text, shared modal, focus return (ROADMAP) |
-| P5-08 | 1.0 | S | decided: none at all | The packaged menu has Developer Tools (ROADMAP) |
+| P5-03 | 1.0 | S | fixed (`feat/shell-ui`) | No React error boundary |
+| P5-04 | Polish | S | fixed (`feat/shell-ui`) | The Appearance tab is a placeholder that mentions "Phase 5" |
+| P5-05 | Polish | S | fixed (`feat/shell-ui`), but for `CategoryList.jsx` | Unused: `CategoryList.jsx` (to become the categories sidebar, P3-03), `tray.js`, three API wrappers; found on the way: `Button`, `Tooltip`, `ProgressBar` and `animations.css` |
+| P5-06 | Polish | M | open | Styles are inline in the JSX (the colours are not any more: each is a named token, and a test keeps it so) |
+| P5-07 | Polish | M | fixed (`feat/shell-ui`) | Contrast of dim text, shared modal, focus return (ROADMAP); the edges of fields, the focus ring and motion came with it |
+| P5-08 | 1.0 | S | fixed (`feat/shell-ui`) | The packaged menu has Developer Tools (ROADMAP); decided: none at all |
 | P5-09 | Polish | M | open | No folder picker; scheduling needs a paused or failed download, and a repeating schedule drifts by an hour across a daylight-saving change (ROADMAP) |
 | P5-10 | 1.0 | M | open | No packaged build, icon or `chrome-sandbox` setup |
 | P5-11 | 1.0 | M | open | No end-to-end job: the daemon and the built page together |
-| P5-12 | Polish | S | open | When the daemon is lost, the rows keep showing the last state it reported and only the banner says the connection is gone: mark them stale (ROADMAP) |
+| P5-12 | Polish | S | fixed (`feat/shell-ui`) | When the daemon is lost, the rows keep showing the last state it reported and only the banner says the connection is gone: mark them stale (ROADMAP) |
 | P6-01 | 1.0 | L | open | The hand-off is not built: the extension does nothing yet (ROADMAP 4) |
 | P6-02 | Blocker | M | open | Apply the hand-off rules of VIDEO_CAPTURE section 11, loopback and private addresses first, together with the hand-off |
 | P6-03 | Blocker | M | open | The native-messaging manifest holds a placeholder path and extension ID |
