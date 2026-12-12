@@ -65,15 +65,15 @@ export default function GlobalLimit() {
           value={typed ? draft : known ? String(limitToKb(limit)) : ""} placeholder={known ? "" : "—"}
           disabled={!known || busy} onChange={(e) => edit(e.target.value)}
           aria-invalid={invalid} aria-describedby="global-limit-help"
-          style={{flex:1,background:"var(--bg-panel)",border:fieldEdge(invalid),borderRadius:6,padding:"9px 12px",color:"#fff",fontFamily:"monospace",fontSize:12,minWidth:0}} />
+          style={{flex:1,background:"var(--bg-panel)",border:fieldEdge(invalid),borderRadius:6,padding:"9px 12px",color:"var(--text-strong)",fontFamily:"monospace",fontSize:12,minWidth:0}} />
         <button type="submit" disabled={!canApply}
-          style={{padding:"0 18px",background:canApply?"rgba(74,244,138,0.1)":"var(--bg-panel)",border:`1px solid ${canApply?"var(--green)":"var(--border)"}`,borderRadius:6,color:canApply?"var(--green)":"var(--text-dim)",fontSize:11,fontWeight:700,letterSpacing:1,cursor:canApply?"pointer":"default",fontFamily:"monospace"}}>
+          style={{padding:"0 18px",background:canApply?"var(--green-bg)":"var(--bg-panel)",border:`1px solid ${canApply?"var(--green)":"var(--border)"}`,borderRadius:6,color:canApply?"var(--green)":"var(--text-dim)",fontSize:11,fontWeight:700,letterSpacing:1,cursor:canApply?"pointer":"default",fontFamily:"monospace"}}>
           {busy ? "APPLYING…" : "APPLY"}
         </button>
       </div>
       <div id="global-limit-help" style={{fontSize:9,color:invalid?"var(--red)":"var(--text-dim)",marginTop:6}}>{help}</div>
       {refusal && (
-        <div role="alert" style={{marginTop:8,padding:"8px 10px",background:"rgba(244,74,74,0.08)",border:"1px solid var(--red)",borderRadius:6,color:"var(--red)",fontSize:11,wordBreak:"break-word"}}>
+        <div role="alert" style={{marginTop:8,padding:"8px 10px",background:"var(--red-bg)",border:"1px solid var(--red)",borderRadius:6,color:"var(--red)",fontSize:11,wordBreak:"break-word"}}>
           {refusal}
         </div>
       )}

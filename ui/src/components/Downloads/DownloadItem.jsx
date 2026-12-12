@@ -12,6 +12,7 @@ import FileIcon from "./FileIcon";
 import StatusBadge from "./StatusBadge";
 import SegmentBar from "./SegmentBar";
 import ConfirmModal from "../Modals/ConfirmModal";
+import { TONES } from "../Shared/tones";
 import { State, percentOf } from "../../model/downloads";
 import { formatBytes, formatEta, formatSpeed } from "../../model/format";
 import { pauseDownload, removeDownload, resumeDownload } from "../../store/downloadActions";
@@ -27,10 +28,10 @@ const PRIMARY = {
 };
 
 function ActionButton({ label, name, danger, disabled, onClick }) {
-  const color = danger ? "var(--red)" : "var(--green)";
+  const tone = danger ? TONES.red : TONES.green;
   return (
     <button type="button" aria-label={`${label} ${name}`} disabled={disabled} onClick={onClick}
-      style={{padding:"5px 10px",background:"var(--bg-hover)",border:`1px solid ${color}55`,borderRadius:5,color,fontSize:10,
+      style={{padding:"5px 10px",background:"var(--bg-hover)",border:`1px solid ${tone.line}`,borderRadius:5,color:tone.color,fontSize:10,
         letterSpacing:0.5,cursor:disabled?"default":"pointer",opacity:disabled?0.5:1,fontFamily:"inherit"}}>
       {label}
     </button>
@@ -63,7 +64,7 @@ export default function DownloadItem({ dl, stale = false }) {
   const primary  = PRIMARY[dl.state];
   /* A paused, failed or finished download stays as it is until someone acts, so only these two can be out of date. */
   const unsure   = stale && (running || dl.state === State.QUEUED);
-  const edge     = expanded ? "rgba(74,244,138,0.25)" : unsure ? "var(--text-dim)" : "var(--border)";
+  const edge     = expanded ? TONES.green.line : unsure ? "var(--text-dim)" : "var(--border)";
   const detailsId = `details-${dl.id}`;
 
   return (
@@ -101,7 +102,7 @@ export default function DownloadItem({ dl, stale = false }) {
       </div>
 
       {problem&&(
-        <div role="alert" style={{marginTop:10,padding:"8px 10px",background:"rgba(244,74,74,0.08)",border:"1px solid var(--red)",
+        <div role="alert" style={{marginTop:10,padding:"8px 10px",background:"var(--red-bg)",border:"1px solid var(--red)",
           borderRadius:6,color:"var(--red)",fontSize:10,wordBreak:"break-word"}}>
           {problem}
         </div>
@@ -110,11 +111,11 @@ export default function DownloadItem({ dl, stale = false }) {
       {expanded&&(
         <div id={detailsId} role="group" aria-label={`Details of ${dl.name}`} style={{marginTop:14,paddingTop:14,borderTop:"1px solid var(--border)",display:"grid",gridTemplateColumns:"repeat(4,1fr)",gap:12}}>
           {[["SEGMENTS",dl.segments+"×"],["SOURCE",hostOf(dl.url)],["DOWNLOADED",formatBytes(dl.downloaded)],["ID",dl.id]].map(([k,v])=>(
-            <div key={k}><div style={{fontSize:9,color:"var(--text-dim)",marginBottom:3}}>{k}</div><div style={{fontSize:11,color:"#888"}}>{v}</div></div>
+            <div key={k}><div style={{fontSize:9,color:"var(--text-dim)",marginBottom:3}}>{k}</div><div style={{fontSize:11,color:"var(--text-main)"}}>{v}</div></div>
           ))}
           <div style={{gridColumn:"1 / -1"}}>
             <div style={{fontSize:9,color:"var(--text-dim)",marginBottom:3}}>SAVED AS</div>
-            <div style={{fontSize:11,color:"#888",wordBreak:"break-all"}}>{dl.filePath}</div>
+            <div style={{fontSize:11,color:"var(--text-main)",wordBreak:"break-all"}}>{dl.filePath}</div>
           </div>
           {failed&&dl.error&&(
             <div style={{gridColumn:"1 / -1"}}>

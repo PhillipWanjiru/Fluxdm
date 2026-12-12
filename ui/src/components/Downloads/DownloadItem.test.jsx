@@ -258,8 +258,8 @@ describe("when the list is stale", () => {
   test("its edge is dashed, its badge and its bar are grey", () => {
     setup({ status: 1 }, { stale: true });
     expect(row()).toHaveStyle({ borderStyle: "dashed" });
-    expect(within(row()).getByText("RUNNING")).toHaveStyle({ color: "#888" });
-    // its colour is a token, which jsdom does not keep in a style (styles/colours.test.js reads which one it is)
+    // their colours are tokens, which jsdom does not keep in a style (styles/colours.test.js reads which ones)
+    expect(within(row()).getByText("RUNNING")).toHaveAttribute("data-muted", "true");
     expect(screen.getByRole("progressbar")).toHaveAttribute("data-muted", "true");
   });
 
@@ -269,7 +269,7 @@ describe("when the list is stale", () => {
     expect(row()).toHaveStyle({ borderStyle: "solid" });
     expect(within(row()).getByText("100 B/s")).toBeInTheDocument();
     expect(within(row()).getByText(/8s left/)).toBeInTheDocument();
-    expect(within(row()).getByText("RUNNING")).toHaveStyle({ color: "#4af48a" });
+    expect(within(row()).getByText("RUNNING")).not.toHaveAttribute("data-muted");
     expect(screen.getByRole("progressbar")).not.toHaveAttribute("data-muted");
   });
 

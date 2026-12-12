@@ -154,7 +154,7 @@ export default function Modal({ role = "dialog", labelledBy, describedBy, onClos
 
   if (!host) return null;
   return createPortal(
-    <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.75)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 100 }}>
+    <div style={{ position: "fixed", inset: 0, background: "var(--scrim)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 100 }}>
       <div
         ref={box}
         role={role}

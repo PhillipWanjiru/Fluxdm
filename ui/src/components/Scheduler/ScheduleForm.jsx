@@ -10,7 +10,7 @@ import { REPEAT_CHOICES, parseLocalTime, toLocalInput, validateTask } from "../.
 const label = { fontSize: 10, color: "var(--text-dim)", letterSpacing: 1, display: "block", marginBottom: 6 };
 const field = (bad) => ({
   width: "100%", background: "var(--bg-base)", border: fieldEdge(bad), borderRadius: 6,
-  padding: "9px 12px", color: "#fff", fontFamily: "monospace", fontSize: 12,
+  padding: "9px 12px", color: "var(--text-strong)", fontFamily: "monospace", fontSize: 12,
 });
 const hint = (bad) => ({ fontSize: 9, color: bad ? "var(--red)" : "var(--text-dim)", marginTop: 6, minHeight: 11 });
 
@@ -115,7 +115,7 @@ export default function ScheduleForm({ candidates, onCreate, now = Date.now }) {
       </div>
 
       {refusal && (
-        <div role="alert" style={{ margin: "4px 0 12px", padding: "8px 10px", background: "rgba(244,74,74,0.08)", border: "1px solid var(--red)", borderRadius: 6, color: "var(--red)", fontSize: 11, wordBreak: "break-word" }}>
+        <div role="alert" style={{ margin: "4px 0 12px", padding: "8px 10px", background: "var(--red-bg)", border: "1px solid var(--red)", borderRadius: 6, color: "var(--red)", fontSize: 11, wordBreak: "break-word" }}>
           {refusal}
         </div>
       )}
@@ -123,7 +123,7 @@ export default function ScheduleForm({ candidates, onCreate, now = Date.now }) {
       <button
         type="submit"
         disabled={busy || none}
-        style={{ padding: "9px 18px", background: "rgba(74,244,138,0.1)", border: "1px solid var(--green)", borderRadius: 6, color: "var(--green)", fontSize: 11, fontWeight: 700, letterSpacing: 1, cursor: busy ? "wait" : none ? "default" : "pointer", opacity: none ? 0.5 : 1, fontFamily: "monospace" }}
+        style={{ padding: "9px 18px", background: "var(--green-bg)", border: "1px solid var(--green)", borderRadius: 6, color: "var(--green)", fontSize: 11, fontWeight: 700, letterSpacing: 1, cursor: busy ? "wait" : none ? "default" : "pointer", opacity: none ? 0.5 : 1, fontFamily: "monospace" }}
       >
         {busy ? "SCHEDULING…" : "SCHEDULE"}
       </button>

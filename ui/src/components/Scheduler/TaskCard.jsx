@@ -4,12 +4,13 @@
 import React from "react";
 import { Phase, describeRepeat, formatWhen, phaseOf } from "../../model/tasks";
 import { formatEta } from "../../model/format";
+import { TONES } from "../Shared/tones";
 
-/* The label of a phase is read, so it needs 4.5:1 on the badge's own background. */
+/* The label of a phase is read, so it needs 4.5:1 on the badge's own tint. */
 export const PHASE_BADGES = {
-  [Phase.WAITING]: { label: "WAITING", color: "#4af48a", bg: "#0a1f12" },
-  [Phase.DUE]: { label: "DUE", color: "#f4c44a", bg: "#1f1a0a" },
-  [Phase.FINISHED]: { label: "FINISHED", color: "#888", bg: "#1a1a1a" },
+  [Phase.WAITING]: { label: "WAITING", ...TONES.green },
+  [Phase.DUE]: { label: "DUE", ...TONES.amber },
+  [Phase.FINISHED]: { label: "FINISHED", ...TONES.grey },
 };
 
 function timeLine(task, phase, nowSecs) {
@@ -50,7 +51,7 @@ export default function TaskCard({ task, download, nowSecs, busy = false, onDele
           <span
             style={{
               fontSize: 9, fontWeight: 700, letterSpacing: 1, padding: "3px 7px", borderRadius: 4, flexShrink: 0,
-              color: badge.color, background: badge.bg, border: `1px solid ${badge.color}33`, fontFamily: "monospace",
+              color: badge.color, background: badge.bg, border: `1px solid ${badge.line}`, fontFamily: "monospace",
             }}
           >
             {badge.label}
@@ -59,7 +60,7 @@ export default function TaskCard({ task, download, nowSecs, busy = false, onDele
         <div style={{ fontSize: 10, color: "var(--text-dim)", wordBreak: "break-all" }}>
           {download ? download.filePath : "No longer in the list of downloads"}
         </div>
-        <div style={{ fontSize: 10, color: "#888", marginTop: 4 }}>
+        <div style={{ fontSize: 10, color: "var(--text-main)", marginTop: 4 }}>
           {timeLine(task, phase, nowSecs)}
           {repeats ? ` · ${describeRepeat(task.repeatSecs)}` : ""}
         </div>

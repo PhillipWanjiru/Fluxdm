@@ -7,6 +7,7 @@ import { initialSettings } from "../../store/settingsSlice";
 import { loadSettings, persistSettings } from "../../store/persist";
 import SettingsView from "./SettingsView";
 import { getBandwidthLimit } from "../../api/stats";
+import { startThemeSync } from "../../store/themeSync";
 
 jest.mock("../../api/stats"); /* the limit on all downloads together is the daemon's; GlobalLimit.test.jsx covers it */
 
@@ -70,5 +71,73 @@ describe("network settings", () => {
     expect(screen.getByRole("button", { name: "8×" })).toHaveAttribute("aria-pressed", "false");
     expect(store.getState().settings.defaultSegments).toBe(16);
     expect(loadSettings().defaultSegments).toBe(16);
+  });
+});
+
+describe("appearance settings", () => {
+  const open = async (user) => user.click(screen.getByRole("button", { name: "Appearance" }));
+  const chosen = () => within(screen.getByRole("group", { name: "Theme" })).getAllByRole("button", { pressed: true }).map((b) => b.textContent);
+
+  test("offer dark, light and match system, with dark on to begin with, and no talk of a later phase", async () => {
+    const { user } = setup();
+    await open(user);
+    const group = screen.getByRole("group", { name: "Theme" });
+    expect(within(group).getAllByRole("button").map((b) => b.textContent)).toEqual(["Dark", "Light", "Match system"]);
+    expect(chosen()).toEqual(["Dark"]);
+    expect(screen.queryByText(/Phase 5|coming/i)).toBeNull();
+  });
+
+  test("a choice is made in the store and kept for the next start", async () => {
+    const { store, user } = setup();
+    await open(user);
+
+    await user.click(screen.getByRole("button", { name: "Light" }));
+    expect(chosen()).toEqual(["Light"]);
+    expect(store.getState().settings.theme).toBe("light");
+    expect(loadSettings().theme).toBe("light");
+
+    await user.click(screen.getByRole("button", { name: "Match system" }));
+    expect(chosen()).toEqual(["Match system"]);
+    expect(store.getState().settings.theme).toBe("system");
+    expect(loadSettings().theme).toBe("system");
+  });
+
+  test("shows the choice that was kept, when the settings are opened on the next start", async () => {
+    window.localStorage.setItem("fluxdm.settings.v1", JSON.stringify({ theme: "system" }));
+    const store = makeStore({ settings: { ...initialSettings, ...loadSettings() } });
+    const user = userEvent.setup();
+    render(
+      <Provider store={store}>
+        <SettingsView />
+      </Provider>
+    );
+    await open(user);
+    expect(chosen()).toEqual(["Match system"]);
+  });
+
+  test("a click reaches the page: <html> takes the look, and match system follows the computer", async () => {
+    const { store, user } = setup();
+    const listeners = new Set();
+    const query = { matches: false, addEventListener: (_t, fn) => listeners.add(fn), removeEventListener: (_t, fn) => listeners.delete(fn) };
+    const stop = startThemeSync(store, { query });
+    try {
+      expect(document.documentElement).toHaveAttribute("data-theme", "dark");
+      await open(user);
+
+      await user.click(screen.getByRole("button", { name: "Light" }));
+      expect(document.documentElement).toHaveAttribute("data-theme", "light");
+
+      await user.click(screen.getByRole("button", { name: "Match system" }));
+      expect(document.documentElement).toHaveAttribute("data-theme", "dark");
+      query.matches = true;
+      listeners.forEach((fn) => fn());
+      expect(document.documentElement).toHaveAttribute("data-theme", "light");
+
+      await user.click(screen.getByRole("button", { name: "Dark" }));
+      expect(document.documentElement).toHaveAttribute("data-theme", "dark");
+    } finally {
+      stop();
+      document.documentElement.removeAttribute("data-theme");
+    }
   });
 });

@@ -1,15 +1,47 @@
-/* FluxDM: the colours of the interface, written once.
- * What is drawn in them has to meet WCAG 2.1 AA: 4.5:1 for text, 3:1 for what has to be seen to use the interface
- * (the edge of a field, the focus ring, a progress bar on its track). styles/colours.test.js reads this file and
- * fails when a pair falls short. */
+/* FluxDM: every colour of the interface, written once, for each look. Nothing else is allowed to type one.
+ *
+ * The page is dark unless store/themeSync.js sets data-theme="light" on <html>, which it does for a choice of Light
+ * and for Match system on a computer set to light. A name has to be defined in both looks, and every name has to be
+ * used; styles/colours.test.js fails for a colour typed anywhere else, for a name one look lacks, for one nothing
+ * uses and for one that is misspelt.
+ *
+ * What is drawn in them has to meet WCAG 2.1 AA in both looks: 4.5:1 for text, 3:1 for what has to be seen to use
+ * the interface (the edge of a field, the focus ring, a progress bar on its track). The same test reads the pairs.
+ *
+ *   --bg-*          what things are drawn on: the page, a panel, a hovered row, the box of a dialog
+ *   --border        the hairline between panels, and the track of a progress bar
+ *   --border-control  the edge of a form field. A field has to be found; a hairline cannot be (1.1:1).
+ *   --text-*        text: strong for titles, main for what is read, dim for what is beside it
+ *   --on-accent     text drawn on a solid accent
+ *   --green ...     the accents, as text and as lines and bars
+ *   --green-bg ...  the tint behind an accent: a badge, an icon, a selected button, an alert
+ *   --green-line ...  the edge of a tinted thing. An edge cannot be the accent with two digits added to it
+ *                   (`${colour}33`) once the accent is var(--x): the browser then drops the whole border.
+ *   --focus         the ring round whatever the keyboard has reached (global.css)
+ *   --scrim         what dims the page behind a dialog */
 :root {
+  color-scheme: dark; /* the date picker, the scrollbars and a form field's own parts follow */
   --bg-base:#0a0a0a;--bg-panel:#0d0d0d;--bg-hover:#141414;--bg-dialog:#111;
-  --border:#1a1a1a;
-  /* The edge of a form field. --border is a hairline between panels (1.1:1 on them); a field has to be found. */
-  --border-control:#707070;
-  --text-main:#ccc;--text-dim:#8a8a8a;--green:#4af48a;--blue:#4ab3f4;
-  --amber:#f4c44a;--red:#f44a4a;--purple:#9a8af4;
-  /* The ring round whatever the keyboard has reached (global.css). */
+  --border:#1a1a1a;--border-control:#707070;
+  --text-strong:#fff;--text-main:#ccc;--text-dim:#8a8a8a;--on-accent:#000;
+  --green:#4af48a;--blue:#4ab3f4;--amber:#f4c44a;--red:#f44a4a;--purple:#9a8af4;
+  --green-bg:#0a1f12;--blue-bg:#0a1220;--amber-bg:#1f1a0a;--red-bg:#1f0a0a;--purple-bg:#1a1a2a;--grey-bg:#1a1a1a;
+  --green-line:rgba(74,244,138,0.3);--blue-line:rgba(74,179,244,0.3);--amber-line:rgba(244,196,74,0.3);
+  --red-line:rgba(244,74,74,0.3);--purple-line:rgba(154,138,244,0.3);
   --focus:#4ab3f4;
+  --scrim:rgba(0,0,0,0.75);
   --font-mono:"JetBrains Mono","Fira Code",monospace;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg-base:#f4f5f7;--bg-panel:#fff;--bg-hover:#eceef2;--bg-dialog:#fff;
+  --border:#d5d8de;--border-control:#7a7f8a;
+  --text-strong:#0a0c10;--text-main:#1d2129;--text-dim:#586070;--on-accent:#fff;
+  --green:#0b7a3b;--blue:#0a64a8;--amber:#8a5a00;--red:#c4262e;--purple:#5a47c9;
+  --green-bg:#e2f4e9;--blue-bg:#e0eef9;--amber-bg:#fbefd0;--red-bg:#fce4e4;--purple-bg:#ebe8fb;--grey-bg:#e8eaee;
+  --green-line:rgba(11,122,59,0.4);--blue-line:rgba(10,100,168,0.4);--amber-line:rgba(138,90,0,0.4);
+  --red-line:rgba(196,38,46,0.4);--purple-line:rgba(90,71,201,0.4);
+  --focus:#0a64a8;
+  --scrim:rgba(15,17,23,0.5);
 }

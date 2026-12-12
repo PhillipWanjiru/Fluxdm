@@ -6,6 +6,7 @@
  * Only what the UI owns is stored. The limit on all downloads together belongs to the daemon and is read from it
  * (store/bandwidthSlice.js). */
 import { MAX_SEGMENTS, hasControlChars, isAbsoluteDirectory } from "../model/destination";
+import { isTheme } from "../model/theme";
 
 const KEY = "fluxdm.settings.v1";
 
@@ -13,7 +14,7 @@ const KEY = "fluxdm.settings.v1";
 const VALID = {
   downloadDir: (v) => typeof v === "string" && isAbsoluteDirectory(v) && !hasControlChars(v),
   defaultSegments: (v) => Number.isInteger(v) && v >= 1 && v <= MAX_SEGMENTS,
-  theme: (v) => v === "dark",
+  theme: isTheme,
 };
 
 function pick(settings) {

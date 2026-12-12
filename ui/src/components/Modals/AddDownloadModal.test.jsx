@@ -1,5 +1,5 @@
 import React from "react";
-import { act, render, screen } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Provider } from "react-redux";
 import { makeStore } from "../../store";
@@ -9,6 +9,7 @@ import AddDownloadModal from "./AddDownloadModal";
 import { start } from "../../api/downloads";
 import { ApiError } from "../../api/errors";
 import { fromDaemon } from "../../model/downloads";
+import { SEGMENT_CHOICES } from "../../model/destination";
 import { daemonDownload } from "../../testing/fixtures";
 
 jest.mock("../../api/downloads");
@@ -40,6 +41,12 @@ describe("the new-download dialog", () => {
     expect(dir()).toHaveValue("/data/dl");
     expect(screen.getByRole("button", { name: "16×" })).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByRole("button", { name: "8×" })).toHaveAttribute("aria-pressed", "false");
+  });
+
+  test("offers every segment count in a group that a screen reader names", () => {
+    setup();
+    const group = screen.getByRole("group", { name: "Segments" });
+    expect(within(group).getAllByRole("button").map((button) => button.textContent)).toEqual(SEGMENT_CHOICES.map((n) => `${n}×`));
   });
 
   test("suggests a file name from the address until the user names the file", async () => {

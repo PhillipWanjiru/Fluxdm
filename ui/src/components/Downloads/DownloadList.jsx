@@ -28,13 +28,13 @@ export default function DownloadList() {
         <div role="group" aria-label="Show downloads that are" style={{display:"flex",gap:20}}>
           {TABS.map(t=>(
             <button key={t} type="button" onClick={()=>setTab(t)} aria-pressed={tab===t} style={{background:"none",border:"none",
-              color:tab===t?"#fff":"var(--text-dim)",fontSize:11,cursor:"pointer",fontFamily:"inherit",
+              color:tab===t?"var(--text-strong)":"var(--text-dim)",fontSize:11,cursor:"pointer",fontFamily:"inherit",
               letterSpacing:1,padding:"0 0 14px",borderBottom:`2px solid ${tab===t?"var(--green)":"transparent"}`,textTransform:"uppercase"}}>
               {t}<span style={{marginLeft:6,color:t==="failed"&&counts.failed>0?"var(--red)":"var(--text-dim)"}}>{counts[t]}</span>
             </button>
           ))}
         </div>
-        <button onClick={()=>setShowAdd(true)} style={{padding:"8px 16px",background:"var(--green)",border:"none",borderRadius:6,color:"#000",fontSize:11,fontWeight:700,cursor:"pointer",fontFamily:"inherit",letterSpacing:1}}>
+        <button onClick={()=>setShowAdd(true)} style={{padding:"8px 16px",background:"var(--green)",border:"none",borderRadius:6,color:"var(--on-accent)",fontSize:11,fontWeight:700,cursor:"pointer",fontFamily:"inherit",letterSpacing:1}}>
           + ADD URL
         </button>
       </div>

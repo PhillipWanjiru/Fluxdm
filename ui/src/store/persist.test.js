@@ -26,6 +26,16 @@ describe("loadSettings", () => {
     expect(loadSettings()).toEqual({ downloadDir: "~/Videos" });
   });
 
+  test.each(["dark", "light", "system"])("keeps the theme %s, which the Appearance tab offers", (theme) => {
+    window.localStorage.setItem(KEY, JSON.stringify({ theme }));
+    expect(loadSettings()).toEqual({ theme });
+  });
+
+  test.each(["Dark", "auto", "", null, 1, true, ["light"], { theme: "light" }])("drops a theme of %j, so that the start is dark", (theme) => {
+    window.localStorage.setItem(KEY, JSON.stringify({ theme, defaultSegments: 4 }));
+    expect(loadSettings()).toEqual({ defaultSegments: 4 });
+  });
+
   test("damaged text, or something that is not an object, is ignored", () => {
     for (const text of ["{not json", "null", "42", '"text"', "[1,2]"]) {
       window.localStorage.setItem(KEY, text);
@@ -52,6 +62,13 @@ describe("persistSettings", () => {
     const store = fresh();
     store.dispatch(update({ defaultSegments: 16, scratch: 12345 }));
     expect(JSON.parse(window.localStorage.getItem(KEY))).toEqual({ downloadDir: "~/Downloads", defaultSegments: 16, theme: "dark" });
+  });
+
+  test("saves a theme that is chosen, and the next start reads it back", () => {
+    const store = fresh();
+    store.dispatch(update({ theme: "system" }));
+    expect(JSON.parse(window.localStorage.getItem(KEY)).theme).toBe("system");
+    expect(loadSettings().theme).toBe("system");
   });
 
   test("does not write while something else in the store changes", () => {

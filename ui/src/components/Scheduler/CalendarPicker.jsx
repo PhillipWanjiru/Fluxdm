@@ -20,10 +20,9 @@ export default function CalendarPicker({ id, value, onChange, min, invalid = fal
         border: fieldEdge(invalid),
         borderRadius: 6,
         padding: "9px 12px",
-        color: "#fff",
+        color: "var(--text-strong)",
         fontFamily: "monospace",
         fontSize: 12,
-        colorScheme: "dark" /* the picker's own icon and pop-up, light on dark */,
       }}
     />
   );
