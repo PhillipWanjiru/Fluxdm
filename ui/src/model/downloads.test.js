@@ -102,8 +102,25 @@ describe("fileTypeOf", () => {
     ["data.bin", "default"],
     ["README", "default"],
     [".hidden", "default"],
+    ["iso", "default"] /* a file called iso is not a disc image: there is no extension */,
+    ["mp4", "default"],
+    ["archive.", "default"],
   ])("%s is %s", (name, type) => {
     expect(fileTypeOf(name)).toBe(type);
+  });
+
+  /* A server chooses the name of the file it sends. An extension that is the name of something every object has
+   * came back as that thing: "constructor" as the function Object, "__proto__" as Object.prototype. */
+  test.each(["constructor", "Constructor", "__proto__", "__PROTO__", "prototype", "toString", "hasOwnProperty", "valueOf"])(
+    "a file that ends in .%s has no type of its own, and the type is still a name",
+    (extension) => {
+      expect(fileTypeOf(`file.${extension}`)).toBe("default");
+    }
+  );
+
+  test("reaches the model: a download of such a file is a plain file", () => {
+    expect(fromDaemon(daemonDownload({ filePath: "/d/file.constructor" })).type).toBe("default");
+    expect(fromDaemon(daemonDownload({ filePath: "/d/file.__proto__" })).type).toBe("default");
   });
 });
 
