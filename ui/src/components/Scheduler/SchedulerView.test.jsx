@@ -269,6 +269,23 @@ describe("the form", () => {
     expect(screen.queryByRole("list", { name: "Scheduled tasks" })).not.toBeInTheDocument();
   });
 
+  test("keeps the button clear of the hints above it, with one gap and not two", async () => {
+    const { user } = await setup();
+    /* jsdom lays nothing out, so the styles are read. The button asks for the space above it, which it had none
+     * of: it sat on the hint under the fields. */
+    const button = screen.getByRole("button", { name: "SCHEDULE" });
+    expect(button.style.marginTop).toBe("12px");
+
+    /* What the daemon refuses is drawn between the two, and used to carry a margin below it for the same purpose. */
+    createTask.mockRejectedValue(new ApiError("The daemon is not ready (is fluxdm-core running?).", { kind: "unavailable", status: 503 }));
+    await pick(user, "paused.iso (paused)");
+    fireEvent.change(whenField(), { target: { value: "2026-11-06T02:00" } });
+    await submit(user);
+    await flush();
+    expect(screen.getByRole("alert").style.marginBottom).toBe("0px");
+    expect(screen.getByRole("button", { name: "SCHEDULE" }).style.marginTop).toBe("12px");
+  });
+
   test("a second click while it is being made does not make it twice", async () => {
     const { user } = await setup();
     let finish;
