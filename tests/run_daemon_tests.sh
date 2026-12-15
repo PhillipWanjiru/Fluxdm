@@ -8,6 +8,8 @@
 #                         file, the Host / Origin / token checks, the HTTP filter and the
 #                         STOMP interceptor (driven through stand-in servlet and message objects)
 #   QueueServiceTest      who may run: slots by id, priorities, idempotent release
+#   CategoryServiceTest   the categories: what a name, a folder and an extension may hold,
+#                         the limits, requests at the same moment, what Spring reads, the seeds
 #   CoreIPCClientTest     the wire protocol: replies vs events, ordering, timeouts,
 #                         reconnects, protocol abuse
 #   DownloadServiceTest   the download logic against a scripted fake core: validation,
@@ -27,7 +29,7 @@
 # Options:
 #   --no-e2e     skip the suite that needs the real core binary and takes ~40 s
 #   --no-maven   skip the Maven compile
-#   --loop N     run the four fast suites N times (to flush out timing flakiness)
+#   --loop N     run the five fast suites N times (to flush out timing flakiness)
 #
 # The core binary is core/fluxdm-core (built with `make -C core` if missing); set
 # FLUXDM_CORE to test another build.
@@ -113,6 +115,7 @@ for ((i = 1; i <= LOOP; i++)); do
     [[ $LOOP -gt 1 ]] && info "round $i of $LOOP"
     run_suite ApiSecurityTest
     run_suite QueueServiceTest
+    run_suite CategoryServiceTest
     run_suite CoreIPCClientTest
     run_suite DownloadServiceTest
 done

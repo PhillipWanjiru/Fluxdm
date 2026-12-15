@@ -168,6 +168,7 @@ when run as `REACT_APP_FLUXDM_TOKEN="$(cat ~/.fluxdm/api-token)" npm start`
 | `GET /api/bandwidth`, `PUT /api/bandwidth` | Daemon-wide speed limit (`globalLimitBps`) |
 | `GET /api/stats`, `GET /api/health` | Totals and live speed; liveness of daemon and core |
 | `GET/POST/DELETE /api/scheduler` | Scheduled resumes (one-shot or repeating) |
+| `GET/POST /api/categories`, `PUT/DELETE /api/categories/{id}` | Categories: a name, an optional folder and the file extensions that belong to it (`name`, `savePath`, `extensions`); a first start makes six |
 | `ws://127.0.0.1:7171/ws` (STOMP) | Live progress on `/topic/downloads` and `/topic/downloads/{id}`; send the token in the `CONNECT` frame's `Authorization` header |
 
 Errors come back as `{"error": "..."}` with a fitting status (400, 404, 409, 503).

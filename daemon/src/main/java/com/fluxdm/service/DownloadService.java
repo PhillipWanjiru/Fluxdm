@@ -826,7 +826,8 @@ public class DownloadService implements IPCEventListener {
         return d;
     }
 
-    private static boolean hasControlChars(String s) {
+    /** Also what service/CategoryService refuses in a folder: a control character is never part of a path. */
+    static boolean hasControlChars(String s) {
         for (int i = 0; i < s.length(); i++) {
             char c = s.charAt(i);
             if (c < 0x20 || c == 0x7f) return true;
