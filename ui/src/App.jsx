@@ -16,6 +16,7 @@ import SettingsView from "./components/Settings/SettingsView";
 import ConnectionBanner from "./components/Shared/ConnectionBanner";
 import ErrorBoundary from "./components/Shared/ErrorBoundary";
 import { useBandwidthSync } from "./hooks/useBandwidthSync";
+import { useCategorySync } from "./hooks/useCategorySync";
 import { useLiveSync } from "./hooks/useLiveSync";
 
 const VIEWS = [
@@ -28,9 +29,10 @@ export default function App() {
   const [section, setSection] = useState("downloads");
   useLiveSync();
   useBandwidthSync();
+  useCategorySync();
   return (
     <div style={{display:"flex",height:"100vh",background:"var(--bg-base)"}}>
-      <Sidebar views={VIEWS} active={section} onNavigate={setSection} />
+      <Sidebar views={VIEWS} active={section} onNavigate={setSection} onChooseCategory={() => setSection("downloads")} />
       <main style={{flex:1,overflow:"hidden",display:"flex",flexDirection:"column"}}>
         <ConnectionBanner />
         {VIEWS.map(({ id, label, Component, keepMounted }) => {

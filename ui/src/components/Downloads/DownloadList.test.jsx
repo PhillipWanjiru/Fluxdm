@@ -4,11 +4,13 @@ import userEvent from "@testing-library/user-event";
 import { Provider } from "react-redux";
 import { makeStore } from "../../store";
 import DownloadList from "./DownloadList";
+import { categoriesLoaded, categoryChosen, readStarted } from "../../store/categoriesSlice";
 import { coreChanged, linkChanged } from "../../store/connectionSlice";
 import { received } from "../../store/downloadsSlice";
+import { categoryFromDaemon } from "../../model/categories";
 import { Link } from "../../model/connection";
 import { fromDaemon } from "../../model/downloads";
-import { daemonList } from "../../testing/fixtures";
+import { daemonCategories, daemonCategory, daemonList } from "../../testing/fixtures";
 
 /* The list shows what is in the store; filling it is the live sync's job (store/liveSync.js). The link is live
  * unless a test says otherwise, because what a stale list shows is not what is under test in most of them. */
@@ -199,5 +201,124 @@ describe("while what it shows may be out of date", () => {
     expect(within(row(1)).getByText(/8s left/)).toBeInTheDocument();
     expect(within(row(1)).queryByText("no live data")).not.toBeInTheDocument();
     expect(row(1)).not.toHaveAttribute("data-stale");
+  });
+});
+
+describe("narrowed to a category", () => {
+  const SHOWING = /^Showing the downloads in/;
+
+  /* The five downloads of daemonList: a.iso (running) and b.zip (paused) are active, c.mp4 queued, d.pdf complete and
+   * e.bin failed; in the categories of daemonCategories they are Software's, Compressed's, Video's, Documents' and
+   * General's, which takes what fits no other. */
+  function renderNarrowed(chosen) {
+    const utils = renderList();
+    const load = (raw) => act(() => {
+      utils.store.dispatch(readStarted());
+      utils.store.dispatch(categoriesLoaded({ items: raw.map(categoryFromDaemon), version: utils.store.getState().categories.version }));
+    });
+    load(daemonCategories());
+    if (chosen !== undefined) utils.dispatch(categoryChosen(chosen));
+    return { ...utils, load };
+  }
+
+  test("says nothing while no category is chosen, and shows every download", async () => {
+    renderNarrowed();
+    expect(await screen.findByText("a.iso")).toBeInTheDocument();
+    expect(screen.getByText("b.zip")).toBeInTheDocument();
+    expect(screen.queryByText(SHOWING)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Show all downloads" })).not.toBeInTheDocument();
+  });
+
+  test("shows only the downloads of the chosen category, and a line says which", async () => {
+    renderNarrowed(4); /* Compressed */
+    expect(await screen.findByText("b.zip")).toBeInTheDocument();
+    expect(screen.queryByText("a.iso")).not.toBeInTheDocument();
+    expect(screen.getByText(SHOWING)).toHaveTextContent("Showing the downloads in Compressed");
+  });
+
+  test("follows the choice across the tabs", async () => {
+    renderNarrowed(1); /* Video: c.mp4, which is queued */
+    const user = userEvent.setup();
+    expect(await screen.findByText("NO DOWNLOADS IN THIS VIEW")).toBeInTheDocument();
+    await user.click(tab("queued"));
+    expect(screen.getByText("c.mp4")).toBeInTheDocument();
+    await user.click(tab("complete"));
+    expect(screen.queryByText("d.pdf")).not.toBeInTheDocument();
+  });
+
+  test("the tabs count only the downloads of the category", async () => {
+    renderNarrowed(4);
+    await screen.findByText("b.zip");
+    expect(tab("active")).toHaveTextContent("1");
+    expect(tab("queued")).toHaveTextContent("0");
+    expect(tab("complete")).toHaveTextContent("0");
+    expect(tab("failed")).toHaveTextContent("0");
+  });
+
+  test("the cards and the speed stay for all downloads", async () => {
+    renderNarrowed(4);
+    await screen.findByText("b.zip");
+    const card = (label) => screen.getByRole("group", { name: label });
+    expect(card("RUNNING")).toHaveTextContent("1");
+    expect(card("QUEUED")).toHaveTextContent("1");
+    expect(card("COMPLETED")).toHaveTextContent("1");
+    expect(card("TOTAL")).toHaveTextContent("5");
+    expect(screen.getByText("↓ 100 B/s")).toBeInTheDocument();
+  });
+
+  test("a category with nothing in it shows the empty list, and the tabs all say 0", async () => {
+    renderNarrowed(2); /* Audio */
+    expect(await screen.findByText("NO DOWNLOADS IN THIS VIEW")).toBeInTheDocument();
+    for (const name of ["active", "queued", "complete", "failed"]) expect(tab(name)).toHaveTextContent("0");
+  });
+
+  test("the category that takes the rest has what fits no other, and its failed one is counted", async () => {
+    renderNarrowed(6); /* General: e.bin, which failed */
+    const user = userEvent.setup();
+    expect(tab("failed")).toHaveTextContent("1");
+    await user.click(tab("failed"));
+    expect(screen.getByText("e.bin")).toBeInTheDocument();
+  });
+
+  test("the line lets go of the choice, and everything is shown again", async () => {
+    const { store } = renderNarrowed(4);
+    await screen.findByText("b.zip");
+    expect(screen.queryByText("a.iso")).not.toBeInTheDocument();
+
+    await userEvent.setup().click(screen.getByRole("button", { name: "Show all downloads" }));
+    expect(store.getState().categories.chosenId).toBeNull();
+    expect(screen.getByText("a.iso")).toBeInTheDocument();
+    expect(screen.getByText("b.zip")).toBeInTheDocument();
+    expect(screen.queryByText(SHOWING)).not.toBeInTheDocument();
+    expect(tab("active")).toHaveTextContent("2");
+  });
+
+  test("its button never submits a form it is placed in", async () => {
+    renderNarrowed(4);
+    expect(await screen.findByRole("button", { name: "Show all downloads" })).toHaveAttribute("type", "button");
+  });
+
+  test("a category that the daemon no longer has is let go of: the list is not left narrowed to nothing", async () => {
+    const { load } = renderNarrowed(4);
+    await screen.findByText("b.zip");
+    load(daemonCategories().filter((c) => c.id !== 4));
+    expect(screen.queryByText(SHOWING)).not.toBeInTheDocument();
+    expect(screen.getByText("a.iso")).toBeInTheDocument();
+  });
+
+  test("changing what a category holds changes what is shown, though nothing was stored on the downloads", async () => {
+    const { load } = renderNarrowed(1); /* Video */
+    await screen.findByText("NO DOWNLOADS IN THIS VIEW");
+    load(daemonCategories().map((c) => (c.id === 1 ? daemonCategory({ ...c, extensions: [...c.extensions, ".iso"] }) : c.id === 5 ? { ...c, extensions: [".deb"] } : c)));
+    expect(screen.getByText("a.iso")).toBeInTheDocument();
+    expect(tab("active")).toHaveTextContent("1");
+  });
+
+  test("shows the name of the category as the text it is, never as markup", async () => {
+    const { load, dispatch } = renderNarrowed();
+    load([daemonCategory({ id: 1, name: "<b>bold</b>", extensions: [".zip"] }), daemonCategory({ id: 2, name: "Rest", extensions: [] })]);
+    dispatch(categoryChosen(1));
+    expect(await screen.findByText("<b>bold</b>")).toBeInTheDocument();
+    expect(screen.queryByText("bold", { exact: true })).not.toBeInTheDocument();
   });
 });

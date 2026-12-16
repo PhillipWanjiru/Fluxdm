@@ -1,4 +1,4 @@
-import { DaemonStatus, State, TABS, applyEvent, etaFromSpeed, fileTypeOf, fromDaemon, mergeSnapshot, percentOf, stateOf } from "./downloads";
+import { DaemonStatus, State, TABS, applyEvent, etaFromSpeed, fileTypeOf, fromDaemon, inTab, mergeSnapshot, percentOf, stateOf, tabCounts } from "./downloads";
 import { daemonDownload } from "../testing/fixtures";
 
 const model = (over) => fromDaemon(daemonDownload(over));
@@ -260,5 +260,48 @@ describe("mergeSnapshot", () => {
     const known = Object.freeze({ ...live({ downloaded: 250 }), downloaded: 700 });
     const fresh = Object.freeze(live({ downloaded: 400 }));
     expect(() => mergeSnapshot(known, fresh)).not.toThrow();
+  });
+});
+
+describe("tabCounts and inTab", () => {
+  /* a running, a paused, a queued, a complete and a failed download */
+  const downloads = () => [
+    model({ id: 1, status: DaemonStatus.RUNNING }),
+    model({ id: 2, status: DaemonStatus.PAUSED }),
+    model({ id: 3, status: DaemonStatus.PENDING }),
+    model({ id: 4, status: DaemonStatus.DONE }),
+    model({ id: 5, status: DaemonStatus.ERROR }),
+  ];
+
+  test("count what each tab shows, what is running, and all of them", () => {
+    expect(tabCounts(downloads())).toEqual({ total: 5, downloading: 1, active: 2, queued: 1, complete: 1, failed: 1 });
+  });
+
+  test("count nothing when there is nothing", () => {
+    expect(tabCounts([])).toEqual({ total: 0, downloading: 0, active: 0, queued: 0, complete: 0, failed: 0 });
+  });
+
+  test("have a count for each tab there is", () => {
+    expect(Object.keys(tabCounts([])).sort()).toEqual(["total", "downloading", ...Object.keys(TABS)].sort());
+  });
+
+  test("inTab keeps what a tab shows, in the order it was given", () => {
+    expect(inTab(downloads(), "active").map((d) => d.id)).toEqual([1, 2]);
+    expect(inTab(downloads(), "queued").map((d) => d.id)).toEqual([3]);
+    expect(inTab(downloads(), "complete").map((d) => d.id)).toEqual([4]);
+    expect(inTab(downloads(), "failed").map((d) => d.id)).toEqual([5]);
+  });
+
+  test("inTab shows nothing for a tab there is not, and does not change what it was given", () => {
+    const all = Object.freeze(downloads());
+    expect(inTab(all, "archived")).toEqual([]);
+    expect(inTab(all, undefined)).toEqual([]);
+    expect(all).toHaveLength(5);
+  });
+
+  test("the tabs between them hold every download once", () => {
+    const all = downloads();
+    const shown = Object.keys(TABS).flatMap((tab) => inTab(all, tab).map((d) => d.id));
+    expect(shown.sort()).toEqual([1, 2, 3, 4, 5]);
   });
 });

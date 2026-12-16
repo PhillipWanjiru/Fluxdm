@@ -9,7 +9,7 @@
  *   eventReceived  one push event from /topic/downloads
  */
 import { createEntityAdapter, createSelector, createSlice } from "@reduxjs/toolkit";
-import { State, TABS, applyEvent, mergeSnapshot } from "../model/downloads";
+import { State, applyEvent, inTab, mergeSnapshot, tabCounts } from "../model/downloads";
 
 const adapter = createEntityAdapter({ sortComparer: (a, b) => b.id - a.id });
 
@@ -49,15 +49,8 @@ const selectors = adapter.getSelectors((state) => state.downloads);
 export const selectAllDownloads = selectors.selectAll;
 export const selectDownloadById = selectors.selectById;
 
-/* How many downloads each tab shows, how many are actually running (the active tab also holds the paused ones),
- * and the total. */
-export const selectCounts = createSelector(selectAllDownloads, (downloads) => {
-  const counts = { total: downloads.length, downloading: downloads.filter((d) => d.state === State.DOWNLOADING).length };
-  for (const [tab, states] of Object.entries(TABS)) {
-    counts[tab] = downloads.filter((d) => states.includes(d.state)).length;
-  }
-  return counts;
-});
+/* How many downloads each tab shows, how many are actually running, and the total (tabCounts in model/downloads.js). */
+export const selectCounts = createSelector(selectAllDownloads, tabCounts);
 
 /* The speed of all running downloads together, in bytes per second. */
 export const selectTotalSpeed = createSelector(selectAllDownloads, (downloads) =>
@@ -65,7 +58,4 @@ export const selectTotalSpeed = createSelector(selectAllDownloads, (downloads) =
 );
 
 /* The downloads one tab shows. */
-export const selectTab = createSelector(
-  [selectAllDownloads, (_state, tab) => tab],
-  (downloads, tab) => downloads.filter((d) => (TABS[tab] || []).includes(d.state))
-);
+export const selectTab = createSelector([selectAllDownloads, (_state, tab) => tab], inTab);
