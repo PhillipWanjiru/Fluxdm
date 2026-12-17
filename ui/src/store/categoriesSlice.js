@@ -7,9 +7,12 @@
  *   categoriesLoaded  it arrived
  *   categoriesFailed  it could not be read, and why (what was known stays)
  *   categoryChosen    the download list is narrowed to this category, or to none (null)
+ *   categorySaved     the daemon made a category or changed one, and answered with it
+ *   categoryRemoved   the daemon deleted a category, or has none with that id
  *
- * `version` counts the reads that were started. A read says which one it is, and its outcome is dropped when another
- * has started since, so that an answer that comes late cannot put back what a newer one replaced.
+ * `version` counts the reads that were started, and the writes that were done. A read says which one it is, and its
+ * outcome is dropped when another has started since, or a write has been done: an answer that comes late cannot put
+ * back what a newer one, or a change made here, has replaced.
  *
  * The choice cannot outlive its category: a list that does not hold it takes it away, and so does asking for one
  * that is not there. */
@@ -36,6 +39,18 @@ const slice = createSlice({
       if (version !== state.version) return;
       state.error = message;
     },
+    categorySaved: (state, action) => {
+      state.version += 1;
+      if (state.items === null) return; /* the others are not known, so the list cannot be made from this one */
+      const category = action.payload;
+      state.items = [...state.items.filter((c) => c.id !== category.id), category].sort((a, b) => a.id - b.id); /* the daemon lists by id */
+    },
+    categoryRemoved: (state, action) => {
+      state.version += 1;
+      const id = action.payload;
+      if (state.items !== null) state.items = state.items.filter((c) => c.id !== id);
+      if (state.chosenId === id) state.chosenId = null;
+    },
     categoryChosen: (state, action) => {
       const id = action.payload;
       state.chosenId = id !== null && state.items !== null && state.items.some((c) => c.id === id) ? id : null;
@@ -43,7 +58,7 @@ const slice = createSlice({
   },
 });
 
-export const { readStarted, categoriesLoaded, categoriesFailed, categoryChosen } = slice.actions;
+export const { readStarted, categoriesLoaded, categoriesFailed, categorySaved, categoryRemoved, categoryChosen } = slice.actions;
 export default slice.reducer;
 
 /* ── Selectors ────────────────────────────────────────────────────────────────────────────────────────────── */
