@@ -1,18 +1,8 @@
 import { client } from "./client";
-import { getBandwidthLimit, getHealth, getStats, setBandwidthLimit } from "./stats";
+import { getBandwidthLimit, getHealth, setBandwidthLimit } from "./stats";
 import { installFakeDaemon } from "../testing/fakeDaemon";
 
 describe("api/stats", () => {
-  test("getStats reads the totals and the combined speed", async () => {
-    installFakeDaemon(client, { "GET /stats": () => ({ data: { total: 5, active: 2, queued: 1, complete: 2, speedBps: 1500000 } }) });
-    expect(await getStats()).toEqual({ total: 5, active: 2, queued: 1, complete: 2, speedBps: 1500000 });
-  });
-
-  test("a missing or negative number reads as 0", async () => {
-    installFakeDaemon(client, { "GET /stats": () => ({ data: { total: 5, speedBps: -3 } }) });
-    expect(await getStats()).toEqual({ total: 5, active: 0, queued: 0, complete: 0, speedBps: 0 });
-  });
-
   test("the global limit is read and set in bytes per second", async () => {
     const daemon = installFakeDaemon(client, {
       "GET /bandwidth": () => ({ data: { globalLimitBps: 0 } }),

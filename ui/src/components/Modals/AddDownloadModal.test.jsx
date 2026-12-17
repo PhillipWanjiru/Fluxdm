@@ -1,5 +1,5 @@
 import React from "react";
-import { render, screen } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Provider } from "react-redux";
 import { makeStore } from "../../store";
@@ -9,6 +9,7 @@ import AddDownloadModal from "./AddDownloadModal";
 import { start } from "../../api/downloads";
 import { ApiError } from "../../api/errors";
 import { fromDaemon } from "../../model/downloads";
+import { SEGMENT_CHOICES } from "../../model/destination";
 import { daemonDownload } from "../../testing/fixtures";
 
 jest.mock("../../api/downloads");
@@ -40,6 +41,12 @@ describe("the new-download dialog", () => {
     expect(dir()).toHaveValue("/data/dl");
     expect(screen.getByRole("button", { name: "16×" })).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByRole("button", { name: "8×" })).toHaveAttribute("aria-pressed", "false");
+  });
+
+  test("offers every segment count in a group that a screen reader names", () => {
+    setup();
+    const group = screen.getByRole("group", { name: "Segments" });
+    expect(within(group).getAllByRole("button").map((button) => button.textContent)).toEqual(SEGMENT_CHOICES.map((n) => `${n}×`));
   });
 
   test("suggests a file name from the address until the user names the file", async () => {
@@ -127,5 +134,50 @@ describe("the new-download dialog", () => {
     expect(first.onClose).toHaveBeenCalledTimes(1);
     await first.user.click(screen.getByRole("button", { name: "CANCEL" }));
     expect(first.onClose).toHaveBeenCalledTimes(2);
+  });
+
+  test("starts with the focus in the address field, and keeps it inside the dialog", async () => {
+    const { user } = setup();
+    expect(url()).toHaveFocus();
+
+    await user.tab({ shift: true });
+    expect(screen.getByRole("button", { name: "Close" })).toHaveFocus();
+    await user.tab({ shift: true });
+    expect(startButton()).toHaveFocus(); /* round to the last control */
+    await user.tab();
+    expect(screen.getByRole("button", { name: "Close" })).toHaveFocus(); /* and round to the first */
+  });
+
+  test("is a modal dialog with a name", () => {
+    setup();
+    expect(screen.getByRole("dialog", { name: "NEW DOWNLOAD" })).toHaveAttribute("aria-modal", "true");
+  });
+
+  test("neither Close nor Escape ends it while the daemon is answering, and the answer is seen", async () => {
+    let finish;
+    start.mockReturnValue(new Promise((resolve) => (finish = resolve)));
+    const { user, onClose } = setup();
+    await user.type(url(), "https://example.com/a.zip");
+    await user.click(startButton());
+
+    expect(screen.getByRole("button", { name: "Close" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "CANCEL" })).toBeDisabled();
+    await user.keyboard("{Escape}");
+    expect(onClose).not.toHaveBeenCalled();
+
+    await act(async () => finish(fromDaemon(daemonDownload({ id: 3 }))));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  test("goes back to Close and Escape once the daemon has refused", async () => {
+    start.mockRejectedValue(new ApiError("another download is already using /home/u/Downloads/a.zip", { kind: "conflict", status: 409 }));
+    const { user, onClose } = setup();
+    await user.type(url(), "https://example.com/a.zip");
+    await user.click(startButton());
+    await screen.findByRole("alert");
+
+    expect(screen.getByRole("button", { name: "Close" })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: "Close" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });

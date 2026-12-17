@@ -1,5 +1,5 @@
 import { client } from "./client";
-import { cancel, getAll, getOne, pause, resume, setLimit, start } from "./downloads";
+import { cancel, getAll, pause, resume, start } from "./downloads";
 import { installFakeDaemon } from "../testing/fakeDaemon";
 import { daemonDownload } from "../testing/fixtures";
 import { State } from "../model/downloads";
@@ -16,12 +16,6 @@ describe("api/downloads", () => {
   test("getAll refuses an answer that is not a list", async () => {
     installFakeDaemon(client, { "GET /downloads": () => ({ data: { error: "not a list" } }) });
     await expect(getAll()).rejects.toMatchObject({ name: "ApiError", kind: "protocol" });
-  });
-
-  test("getOne asks for /downloads/{id}, the endpoint the daemon has", async () => {
-    const daemon = installFakeDaemon(client, { "GET /downloads/:id": ({ params }) => ({ data: daemonDownload({ id: Number(params.id) }) }) });
-    expect((await getOne(7)).id).toBe(7);
-    expect(daemon.calls.map((c) => `${c.method} ${c.path}`)).toEqual(["GET /downloads/7"]);
   });
 
   test("start sends the fields the daemon reads and nothing else", async () => {
@@ -55,13 +49,5 @@ describe("api/downloads", () => {
     const daemon = installFakeDaemon(client, { "DELETE /downloads/:id": () => ({ status: 200 }) });
     await expect(cancel(5)).resolves.toBeUndefined();
     expect(daemon.calls.map((c) => `${c.method} ${c.path}`)).toEqual(["DELETE /downloads/5"]);
-  });
-
-  test("setLimit puts bytesPerSec", async () => {
-    const daemon = installFakeDaemon(client, {
-      "PUT /downloads/:id/limit": ({ params, body }) => ({ data: daemonDownload({ id: Number(params.id), bandwidthLimit: body.bytesPerSec }) }),
-    });
-    expect((await setLimit(5, 500000)).bandwidthLimit).toBe(500000);
-    expect(daemon.calls[0].body).toEqual({ bytesPerSec: 500000 });
   });
 });

@@ -4,15 +4,18 @@ import { Provider } from "react-redux";
 import { makeStore } from "../../store";
 import { eventReceived, received } from "../../store/downloadsSlice";
 import { limitKnown } from "../../store/bandwidthSlice";
+import { coreChanged, linkChanged } from "../../store/connectionSlice";
+import { Link } from "../../model/connection";
 import { fromDaemon } from "../../model/downloads";
 import { daemonDownload } from "../../testing/fixtures";
 import BandwidthMeter from "./BandwidthMeter";
 
 const dl = (id, status, speedBps) => fromDaemon(daemonDownload({ id, status, speedBps, filePath: `/d/${id}.bin`, url: `https://example.com/${id}.bin` }));
 
-function setup({ downloads = [], limit = null } = {}) {
+function setup({ downloads = [], limit = null, link = Link.LIVE } = {}) {
   const store = makeStore();
   store.dispatch(received(downloads));
+  store.dispatch(linkChanged(link));
   if (limit !== null) store.dispatch(limitKnown(limit));
   render(
     <Provider store={store}>
@@ -88,6 +91,30 @@ describe("the bandwidth meter", () => {
       expect(screen.getByTestId("bandwidth-fill")).toHaveStyle({ width: "50%" });
       dispatch(limitKnown(0));
       expect(screen.queryByRole("meter")).not.toBeInTheDocument();
+    });
+  });
+
+  describe("while what it shows may be out of date", () => {
+    test.each([
+      ["the feed is not connected", (dispatch) => dispatch(linkChanged(Link.OFFLINE))],
+      ["the daemon has lost its core", (dispatch) => dispatch(coreChanged({ up: false, reason: "ipc closed" }))],
+    ])("reads zero, and the meter is empty, when %s", (_why, lose) => {
+      const { dispatch } = setup({ downloads: [dl(1, 1, 2 * MB)], limit: 4 * MB });
+      expect(screen.getByRole("meter")).toHaveAttribute("aria-valuenow", String(2 * MB));
+
+      lose(dispatch);
+      expect(screen.getByText(/↓ 0 B\/s/)).toHaveTextContent("↓ 0 B/s of 4.0 MB/s");
+      expect(screen.getByRole("meter")).toHaveAttribute("aria-valuenow", "0");
+      expect(screen.getByTestId("bandwidth-fill")).toHaveStyle({ width: "0%" });
+    });
+
+    test("reads the speed again once the feed is back", () => {
+      const { dispatch } = setup({ downloads: [dl(1, 1, 2 * MB)], limit: 4 * MB, link: Link.OFFLINE });
+      expect(screen.getByText(/↓ 0 B\/s/)).toBeInTheDocument();
+
+      dispatch(linkChanged(Link.LIVE));
+      expect(screen.getByText(/↓ 2\.0 MB\/s/)).toBeInTheDocument();
+      expect(screen.getByTestId("bandwidth-fill")).toHaveStyle({ width: "50%" });
     });
   });
 });

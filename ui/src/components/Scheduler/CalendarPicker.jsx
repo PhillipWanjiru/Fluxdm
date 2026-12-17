@@ -2,6 +2,7 @@
  * A date and time in the user's own time zone, with the browser's native picker. `value` and `onChange` use the
  * input's own text ("2026-11-06T02:00"); model/tasks.js turns that into the epoch seconds the daemon wants. */
 import React from "react";
+import { fieldEdge } from "../Shared/fieldEdge";
 
 export default function CalendarPicker({ id, value, onChange, min, invalid = false, describedBy }) {
   return (
@@ -15,15 +16,13 @@ export default function CalendarPicker({ id, value, onChange, min, invalid = fal
       aria-describedby={describedBy}
       style={{
         width: "100%",
-        background: "#0a0a0a",
-        border: `1px solid ${invalid ? "var(--red)" : "var(--border)"}`,
+        background: "var(--bg-base)",
+        border: fieldEdge(invalid),
         borderRadius: 6,
         padding: "9px 12px",
-        color: "#fff",
+        color: "var(--text-strong)",
         fontFamily: "monospace",
         fontSize: 12,
-        outline: "none",
-        colorScheme: "dark" /* the picker's own icon and pop-up, light on dark */,
       }}
     />
   );

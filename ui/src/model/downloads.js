@@ -59,14 +59,16 @@ const TYPE_EXTENSIONS = {
   audio: ["mp3", "m4a", "aac", "flac", "ogg", "opus", "wav"],
   pdf: ["pdf"],
 };
-const TYPE_OF_EXTENSION = Object.fromEntries(
+/* A Map, not an object: a server chooses the name of the file it sends, and an object answers "constructor" with the
+ * function Object and "__proto__" with Object.prototype, which are not types. */
+const TYPE_OF_EXTENSION = new Map(
   Object.entries(TYPE_EXTENSIONS).flatMap(([type, extensions]) => extensions.map((e) => [e, type]))
 );
 
 /* The icon a file gets, from its extension. */
 export function fileTypeOf(name) {
   const dot = name.lastIndexOf(".");
-  return dot < 0 ? "default" : TYPE_OF_EXTENSION[name.slice(dot + 1).toLowerCase()] || "default";
+  return dot < 0 ? "default" : TYPE_OF_EXTENSION.get(name.slice(dot + 1).toLowerCase()) || "default";
 }
 
 /* What to call a download: the file it is saved as, else the last part of its URL, else the URL. */

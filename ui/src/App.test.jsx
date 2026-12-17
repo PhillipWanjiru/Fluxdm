@@ -162,3 +162,34 @@ describe("the sidebar's meters", () => {
     expect(store.getState().bandwidth.limitBps).toBe(2 * MB);
   });
 });
+
+describe("when the daemon is lost", () => {
+  test("no part of the window goes on showing the last speed as live, and all of it is back with the link", async () => {
+    getBandwidthLimit.mockResolvedValue(4 * MB);
+    const { dispatch } = await setup();
+    dispatch(received([fromDaemon(daemonDownload({ id: 1, status: 1, speedBps: 1 * MB, filePath: "/d/a.iso", url: "https://example.com/a.iso" }))]));
+    dispatch(linkChanged(Link.LIVE));
+    await flush();
+
+    /* the speed above the graph is a span, and the one in the sidebar is a div */
+    const row = screen.getByTestId("download-1");
+    const meter = () => screen.getByRole("meter", { name: "Bandwidth in use" });
+    expect(within(row).getByText("1.0 MB/s")).toBeInTheDocument();
+    expect(screen.getByText("↓ 1.0 MB/s", { selector: "span" })).toBeInTheDocument();
+    expect(screen.getByText("↓ 1.0 MB/s", { selector: "div" })).toBeInTheDocument();
+    expect(meter()).toHaveAttribute("aria-valuetext", "1.0 MB/s of 4.0 MB/s");
+
+    dispatch(linkChanged(Link.OFFLINE));
+    expect(within(row).getByText("no live data")).toBeInTheDocument();
+    expect(within(row).queryByText("1.0 MB/s")).not.toBeInTheDocument();
+    expect(screen.getByText("↓ —", { selector: "span" })).toBeInTheDocument();
+    expect(screen.getByText("↓ 0 B/s", { selector: "div" })).toBeInTheDocument();
+    expect(meter()).toHaveAttribute("aria-valuetext", "0 B/s of 4.0 MB/s");
+
+    dispatch(linkChanged(Link.LIVE));
+    expect(within(row).getByText("1.0 MB/s")).toBeInTheDocument();
+    expect(screen.getByText("↓ 1.0 MB/s", { selector: "span" })).toBeInTheDocument();
+    expect(screen.getByText("↓ 1.0 MB/s", { selector: "div" })).toBeInTheDocument();
+    expect(meter()).toHaveAttribute("aria-valuetext", "1.0 MB/s of 4.0 MB/s");
+  });
+});

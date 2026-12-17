@@ -8,7 +8,7 @@
  *   listFailed     it could not be, and why
  */
 import { createSlice } from "@reduxjs/toolkit";
-import { Core, Link } from "../model/connection";
+import { Core, Link, isStale } from "../model/connection";
 
 export const initialConnection = { link: Link.CONNECTING, core: Core.UNKNOWN, coreReason: "", syncError: "" };
 
@@ -43,3 +43,6 @@ export const { linkChanged, coreChanged, listLoaded, listFailed } = slice.action
 export default slice.reducer;
 
 export const selectConnection = (state) => state.connection;
+
+/* True while what the list shows may be out of date, see isStale in model/connection.js. */
+export const selectStale = (state) => isStale(state.connection);

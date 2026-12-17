@@ -1,5 +1,5 @@
 /* FluxDM — api/stats.js
- * Totals, the daemon-wide speed limit and the daemon's own health. */
+ * The daemon-wide speed limit and the daemon's own health. */
 import { client } from "./client";
 import { ApiError } from "./errors";
 
@@ -7,18 +7,6 @@ const whole = (v) => {
   const n = Number(v);
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
 };
-
-/* GET /api/stats: how many downloads there are in each group, and the speed of all of them together. */
-export async function getStats() {
-  const { data } = await client.get("/stats");
-  return {
-    total: whole(data.total),
-    active: whole(data.active),
-    queued: whole(data.queued),
-    complete: whole(data.complete),
-    speedBps: whole(data.speedBps),
-  };
-}
 
 /* GET and PUT /api/bandwidth: the limit on all downloads together, in bytes per second, 0 for none. */
 export async function getBandwidthLimit() {

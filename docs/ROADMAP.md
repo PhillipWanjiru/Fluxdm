@@ -35,6 +35,10 @@ follows dependencies and what hurts most, and it changes when something is learn
       sets `no_new_privs` and refuses the system calls it never makes, a limit on running downloads
       (`--max-downloads`), and a file that cannot fit is refused before the disk is asked
       ([SECURITY.md](../SECURITY.md))
+- [x] Desktop shell and UI: no developer tools in the packaged app, an alert in place of an empty window when a
+      view breaks, rows marked stale when the daemon is lost, one dialog that traps the focus, text and controls
+      at WCAG AA with a visible keyboard focus, and a light theme with "Match system", painted from the first
+      frame ([ARCHITECTURE.md](ARCHITECTURE.md#45-looks-focus-and-a-broken-view))
 
 **Prototypes, not wired in yet:** the Manifest V3 extension and the C++ engine layer.
 
@@ -144,10 +148,12 @@ Candidates found so far: a list to start from, not the audit.
 - Categories (decided: implement): `components/Sidebar/CategoryList.jsx` renders an empty `div` today. Build the
   feature across the SQL, the daemon and the UI: a name, a default folder and a list of extensions, a download
   filed by its extension unless a folder was chosen, and a sidebar list with counts that filters the downloads.
-- Unused code: `electron/tray.js`, and three API wrappers that only the tests call: `getOne` and `setLimit` in
-  `api/downloads.js`, `getStats` in `api/stats.js`.
-- One shared modal with a focus trap and focus return; the three dialogs repeat their overlay code and none
-  returns focus to what opened it.
+- Unused code. *Done, on `feat/shell-ui`:* `electron/tray.js`, three API wrappers that only the tests called
+  (`getOne` and `setLimit` in `api/downloads.js`, `getStats` in `api/stats.js`), three shared components (`Button`,
+  `Tooltip`, `ProgressBar`) and a stylesheet that nothing imported are removed. `CategoryList.jsx` stays until the
+  categories are built.
+- One shared modal with a focus trap and focus return. *Done, on `feat/shell-ui`:* both dialogs are built on one
+  (`Shared/Modal`) that is drawn at the end of `<body>`, shuts the page behind it, wraps the focus and gives it back.
 - Electron 29 is no longer supported upstream, and the packaged app carries it (it is a development dependency, so
   `npm audit --omit=dev` does not show it; plain `npm audit` lists 45 advisories against 29.4.6): move to a
   supported major, then re-run the shell's tests and a real-Electron smoke test. `react-scripts` is unmaintained
@@ -157,9 +163,11 @@ Candidates found so far: a list to start from, not the audit.
   binary), `core-js` and `core-js-pure` (they print a funding notice) and `fsevents` (macOS only). Only
   Electron's is needed. When the npm in use can restrict install scripts to an allow-list, adopt it, so that a
   future dependency's script does not run unasked.
-- Dim text (`--text-dim: #666` on `#0a0a0a`) is about 3.5 : 1, under the 4.5 : 1 that WCAG AA asks of small text.
-- When the daemon is lost the list keeps showing the last state it reported (running, with speeds) and only the
-  banner says the connection is gone; consider marking the rows stale.
+- Dim text (`--text-dim: #666` on `#0a0a0a`) was about 3.5 : 1, under the 4.5 : 1 that WCAG AA asks of small text.
+  *Done, on `feat/shell-ui`:* it is 5.3 : 1 or more in both looks, the edges of fields, the focus ring and the
+  progress bars reach 3 : 1, and a test checks every pair that is drawn.
+- When the daemon is lost the list kept showing the last state it reported (running, with speeds) and only the
+  banner said the connection was gone. *Done, on `feat/shell-ui`:* the rows are marked stale.
 - Scheduling needs a paused or failed download; offer "add and start later" as one step. Repeating schedules use
   a fixed number of seconds, so across a daylight-saving change they drift by an hour.
 - A folder picker for the destination (a narrow IPC next to `apiToken`, like it) instead of a typed path.
@@ -167,9 +175,9 @@ Candidates found so far: a list to start from, not the audit.
   place of the stand-ins the UI is tested against today.
 - The packaged app needs `chrome-sandbox` set up by hand on Ubuntu 24.04 and later ([README](../README.md#run-the-desktop-ui));
   a `.deb` should do it.
-- The packaged window keeps Electron's default menu, which includes Reload and Toggle Developer Tools. Decided:
-  no developer tools at all in the packaged app. Set a menu of our own (or none), refuse `openDevTools`, and debug
-  the UI in an ordinary browser against the development server.
+- The packaged window kept Electron's default menu, which includes Reload and Toggle Developer Tools. Decided:
+  no developer tools at all in the packaged app. *Done, on `feat/shell-ui`:* the packaged app has a menu of its own,
+  the window has them switched off, and the UI is debugged in an ordinary browser against the development server.
 
 *Daemon*
 
@@ -185,8 +193,9 @@ tested and merged on its own.
 
 1. The core's protocol handling: redirect targets, `Content-Range`, the hardened build checked on the binary, and
    connection reuse. *Done, on `feat/core-protocol`.*
-2. The shell and the UI: no developer tools, an error boundary, stale rows, the Appearance tab, categories,
-   accessibility, a folder picker, schedules that survive a daylight-saving change.
+2. The shell and the UI, in three pull requests. The first is done, on `feat/shell-ui`: no developer tools, an
+   error boundary, stale rows, accessibility, and the Appearance tab with a light theme. Then the categories, and
+   then a folder picker and schedules that survive a daylight-saving change.
 3. The daemon: production defaults, Flyway, heartbeats, limits, a check that the IPC constants match the core's.
 4. The extension: every browser, the real hand-off with the API token, the rules of VIDEO_CAPTURE section 11.
 5. Install: build scripts, an installer that keeps the database on upgrade, a `systemd --user` unit, a `.deb`, a

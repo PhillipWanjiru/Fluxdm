@@ -15,18 +15,18 @@ jest.mock("../../api/downloads");
 const dl = (over) => fromDaemon(daemonDownload({ filePath: "/d/a.iso", url: "https://example.com/a.iso", ...over }));
 
 /* The list's job: the row follows the store, and is gone when the download is. */
-function Row({ id }) {
+function Row({ id, stale }) {
   const download = useSelector((s) => selectDownloadById(s, id));
-  return download ? <DownloadItem dl={download} /> : <p>gone</p>;
+  return download ? <DownloadItem dl={download} stale={stale} /> : <p>gone</p>;
 }
 
-function setup(over = {}) {
+function setup(over = {}, { stale = false } = {}) {
   const store = makeStore();
   store.dispatch(received([dl({ id: 1, ...over })]));
   const user = userEvent.setup();
   render(
     <Provider store={store}>
-      <Row id={1} />
+      <Row id={1} stale={stale} />
     </Provider>
   );
   return { store, user };
@@ -178,6 +178,28 @@ describe("removing", () => {
     expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
     expect(cancel).not.toHaveBeenCalled();
   });
+
+  test("puts the focus back on Remove, whichever way the question is closed", async () => {
+    const { user } = setup({ status: 1 });
+    await user.click(button("Remove a.iso"));
+    expect(screen.getByRole("button", { name: "Cancel" })).toHaveFocus();
+
+    await user.keyboard("{Escape}");
+    expect(button("Remove a.iso")).toHaveFocus();
+
+    await user.click(button("Remove a.iso"));
+    await user.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Cancel" }));
+    expect(button("Remove a.iso")).toHaveFocus();
+  });
+
+  test("shuts the rest of the list out while it asks", async () => {
+    const { user } = setup({ status: 1 });
+    await user.click(button("Remove a.iso"));
+    expect(screen.queryByRole("button", { name: "Pause a.iso" })).not.toBeInTheDocument(); /* hidden from screen readers */
+    expect(screen.getByTestId("download-1")).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    expect(button("Pause a.iso")).toBeEnabled();
+  });
 });
 
 describe("the card", () => {
@@ -210,5 +232,70 @@ describe("the card", () => {
     const bar = screen.getByRole("progressbar", { name: "a.iso progress" });
     expect(bar).toHaveAttribute("aria-valuenow", "25");
     expect(bar).toHaveAttribute("aria-valuemax", "100");
+  });
+});
+
+describe("when the list is stale", () => {
+  const row = () => screen.getByTestId("download-1");
+
+  test.each([
+    ["running", { status: 1 }],
+    ["queued", { status: 0, speedBps: 0, downloaded: 250 }],
+  ])("a %s download says it has no live data, in the place of its speed", (_state, over) => {
+    setup(over, { stale: true });
+    expect(within(row()).getByText("no live data")).toBeInTheDocument();
+    expect(within(row()).queryByText("100 B/s")).not.toBeInTheDocument();
+    expect(row()).toHaveAttribute("data-stale", "true");
+  });
+
+  test("it shows no time left, and keeps the progress it had", () => {
+    setup({ status: 1 }, { stale: true });
+    expect(within(row()).queryByText(/left/)).not.toBeInTheDocument();
+    expect(within(row()).getByText("25%")).toBeInTheDocument();
+    expect(screen.getByRole("progressbar", { name: "a.iso progress" })).toHaveAttribute("aria-valuenow", "25");
+  });
+
+  test("its edge is dashed, its badge and its bar are grey", () => {
+    setup({ status: 1 }, { stale: true });
+    expect(row()).toHaveStyle({ borderStyle: "dashed" });
+    // their colours are tokens, which jsdom does not keep in a style (styles/colours.test.js reads which ones)
+    expect(within(row()).getByText("RUNNING")).toHaveAttribute("data-muted", "true");
+    expect(screen.getByRole("progressbar")).toHaveAttribute("data-muted", "true");
+  });
+
+  test("it looks as before when the list is not stale", () => {
+    setup({ status: 1 });
+    expect(row()).not.toHaveAttribute("data-stale");
+    expect(row()).toHaveStyle({ borderStyle: "solid" });
+    expect(within(row()).getByText("100 B/s")).toBeInTheDocument();
+    expect(within(row()).getByText(/8s left/)).toBeInTheDocument();
+    expect(within(row()).getByText("RUNNING")).not.toHaveAttribute("data-muted");
+    expect(screen.getByRole("progressbar")).not.toHaveAttribute("data-muted");
+  });
+
+  test("its buttons work: the daemon is the one to refuse", async () => {
+    const { user } = setup({ status: 1 }, { stale: true });
+    pause.mockRejectedValue(new ApiError("Cannot reach the FluxDM daemon.", { kind: "unreachable" }));
+    await user.click(button("Pause a.iso"));
+    expect(pause).toHaveBeenCalledWith(1);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Cannot reach the FluxDM daemon.");
+    expect(button("Remove a.iso")).toBeEnabled();
+  });
+
+  test.each([
+    ["paused", { status: 2, speedBps: 0 }, "paused"],
+    ["failed", { status: 4, speedBps: 0, errorMessage: "connection reset by peer" }, "connection reset by peer"],
+    ["finished", { status: 3, downloaded: 1000, speedBps: 0 }, "complete"],
+  ])("a %s download stays as it was", (_state, over, text) => {
+    setup(over, { stale: true });
+    expect(within(row()).getByText(text)).toBeInTheDocument();
+    expect(row()).not.toHaveAttribute("data-stale");
+    expect(row()).toHaveStyle({ borderStyle: "solid" });
+  });
+
+  test("an opened card can still be read", async () => {
+    const { user } = setup({ status: 1 }, { stale: true });
+    await user.click(screen.getByRole("button", { name: "a.iso" }));
+    expect(screen.getByRole("group", { name: "Details of a.iso" })).toHaveTextContent("/d/a.iso");
   });
 });

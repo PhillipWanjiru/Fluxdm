@@ -5,7 +5,8 @@
  * The page is web content and is treated as such. It runs in a sandbox with no Node. It is served from app://-/ with
  * a Content-Security-Policy instead of being opened from a file (a file page sends "Origin: null", which the daemon
  * refuses). It cannot navigate away, open windows or webviews, or be granted a permission, and only the page itself,
- * not a frame inside it, can ask for the token.
+ * not a frame inside it, can ask for the token. The packaged app has no developer tools: its window is built without
+ * them, its menu has no entry for them, and a debugger asked for on the command line is refused (docs/AUDIT.md, H4).
  *
  * Electron is passed in, so that all of this can be run against a stand-in (shell.test.js); main.js passes the real
  * one. The rules themselves are in security.js and appProtocol.js. */
@@ -13,13 +14,40 @@ const fs = require("fs");
 const path = require("path");
 const { APP_ORIGIN, APP_SCHEME, DEV_ORIGIN } = require("./config");
 const { respond } = require("./appProtocol");
-const { isTrustedUrl } = require("./security");
+const { menuTemplate } = require("./menu");
+const { debuggingFlags, isTrustedUrl } = require("./security");
 
 const TOKEN_CHANNEL = "fluxdm:api-token";
 
-function startShell({ electron, dev, buildDir, tokenFile, preload, platform = process.platform }) {
-  const { app, BrowserWindow, dialog, ipcMain, protocol, session } = electron;
+function startShell({
+  electron,
+  dev,
+  buildDir,
+  tokenFile,
+  preload,
+  platform = process.platform,
+  argv = process.argv.slice(1),
+}) {
+  const { app, BrowserWindow, dialog, ipcMain, Menu, protocol, session } = electron;
   const trusted = (url) => isTrustedUrl(url, { dev });
+
+  /* A debugger on the command line would give whoever started the app the page, the developer tools and the token.
+   * Refused before anything else is set up. What this cannot do is close a port that Chromium has already opened: a
+   * remote-debugging switch may have it open by now, and if it has, it stays open until the process exits, which is
+   * after the box below is dismissed (it blocks). Whoever can start FluxDM with a switch can read the token file as
+   * the same user, so that costs nothing that was not already theirs. Node's inspector and NODE_OPTIONS are closed
+   * for good by Electron's fuses, which a packaged binary has to have set: docs/AUDIT.md, H4. */
+  const debuggers = dev ? [] : debuggingFlags(argv);
+  if (debuggers.length > 0) {
+    dialog.showErrorBox(
+      "FluxDM",
+      `FluxDM was started with ${debuggers.join(" and ")}, which opens a debugger on the app.\n\n` +
+        "The packaged app has no developer tools and refuses to run with one, because a debugger would give whoever " +
+        "started it the page and the daemon's API token.\n\nStart FluxDM again without it."
+    );
+    app.quit();
+    return;
+  }
 
   /* Before the app is ready, or Electron refuses. standard: the scheme has a host and an origin, app://-, which the
    * daemon's Origin check names; secure: the page is a secure context; supportFetchAPI: it may call fetch(). */
@@ -63,6 +91,7 @@ function startShell({ electron, dev, buildDir, tokenFile, preload, platform = pr
         webSecurity: true,
         allowRunningInsecureContent: false,
         webviewTag: false,
+        devTools: dev, /* only a development run has them: no menu entry, shortcut or call opens them otherwise */
       },
     });
 
@@ -75,6 +104,10 @@ function startShell({ electron, dev, buildDir, tokenFile, preload, platform = pr
     contents.on("will-redirect", stay);
     contents.on("will-attach-webview", (event) => event.preventDefault());
     contents.setWindowOpenHandler(() => ({ action: "deny" })); /* nothing in the page opens a window */
+    /* If they open in spite of devTools: false (a bug in Electron, say), they are closed again. */
+    contents.on("devtools-opened", () => {
+      if (!dev) contents.closeDevTools();
+    });
 
     win.loadURL(dev ? DEV_ORIGIN : `${APP_ORIGIN}/`);
   };
@@ -93,6 +126,9 @@ function startShell({ electron, dev, buildDir, tokenFile, preload, platform = pr
   });
 
   app.whenReady().then(() => {
+    /* The packaged app has a menu of its own, without Reload or Toggle Developer Tools (menu.js); `electron .` keeps
+     * Electron's, which a development run wants. */
+    if (!dev) Menu.setApplicationMenu(Menu.buildFromTemplate(menuTemplate({ platform })));
     const ses = session.defaultSession;
     ses.protocol.handle(APP_SCHEME, async (request) => {
       const { status, headers, body } = await respond(buildDir, request);

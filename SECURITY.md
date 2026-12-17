@@ -136,8 +136,11 @@ time to fix the problem before you disclose it.
   daemon (`http://127.0.0.1:7171` and `ws://127.0.0.1:7171`), and no frames, forms, plug-ins, `<base>`, inline code
   or `eval`. The window is sandboxed, has no Node integration and no webviews, cannot navigate or redirect away
   from the app, cannot open windows and is granted no permission. The page's one power over your computer is
-  `window.fluxdm.apiToken()`, which reads the token file and answers only the app's own top-level page. The rules
-  are in `ui/electron/security.js` and are tested (`npm run test:electron`).
+  `window.fluxdm.apiToken()`, which reads the token file and answers only the app's own top-level page. The packaged
+  app has no developer tools (no menu entry, shortcut or call opens them) and quits when it is started with a
+  debugging switch (`--inspect*`, `--remote-debugging-*`); Node's own inspector and `NODE_OPTIONS` are closed by
+  Electron's fuses, which the packaging has to set. The rules are in `ui/electron/security.js` and `ui/electron/shell.js`
+  and are tested (`npm run test:electron`).
 
 ## Known limitations
 
@@ -161,8 +164,8 @@ must stay on loopback.
 6. **The desktop app runs on Electron 29, which upstream no longer supports**, so the Chromium inside it
    receives no security fixes. The page loads nothing from the network and is confined as described above,
    which limits what a flaw could reach, but moving to a supported release is on the audit list
-   ([ROADMAP](docs/ROADMAP.md#before-10-the-audit)). Developer tools stay available in the packaged app, so that
-   a policy violation can be seen.
+   ([ROADMAP](docs/ROADMAP.md#before-10-the-audit)). The packaged app has no developer tools, so nothing in
+   it can be inspected from the window; a policy violation is seen in a development run (`npm run electron:dev`).
 
 ## Hardening checklist for users
 

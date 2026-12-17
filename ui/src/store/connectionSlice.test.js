@@ -1,5 +1,5 @@
 import { Core, Link } from "../model/connection";
-import reducer, { coreChanged, initialConnection, linkChanged, listFailed, listLoaded, selectConnection } from "./connectionSlice";
+import reducer, { coreChanged, initialConnection, linkChanged, listFailed, listLoaded, selectConnection, selectStale } from "./connectionSlice";
 
 const run = (...actions) => actions.reduce(reducer, reducer(undefined, { type: "@@init" }));
 
@@ -35,5 +35,14 @@ describe("connection slice", () => {
   test("selectConnection reads it from the store", () => {
     const connection = run(linkChanged(Link.LIVE));
     expect(selectConnection({ connection })).toBe(connection);
+  });
+
+  test("selectStale is true until the feed is live, and again whenever the core is down", () => {
+    const stale = (...actions) => selectStale({ connection: run(...actions) });
+    expect(stale()).toBe(true); /* still connecting */
+    expect(stale(linkChanged(Link.LIVE))).toBe(false);
+    expect(stale(linkChanged(Link.LIVE), coreChanged({ up: false }))).toBe(true);
+    expect(stale(linkChanged(Link.LIVE), coreChanged({ up: false }), coreChanged({ up: true }))).toBe(false);
+    expect(stale(linkChanged(Link.LIVE), linkChanged(Link.OFFLINE))).toBe(true);
   });
 });

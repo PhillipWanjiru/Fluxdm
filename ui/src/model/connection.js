@@ -49,6 +49,13 @@ export function describeConnection({ link, core, coreReason, syncError }) {
   return null;
 }
 
+/* Whether the list can no longer be taken for what is happening now. Nothing reaches the UI while the push feed is not
+ * live, and the daemon has no running downloads to report while its core is down; a download that was running keeps
+ * in the store the speed it had, and without this it would go on being shown as running at that speed. */
+export function isStale({ link, core }) {
+  return link !== Link.LIVE || core === Core.DOWN;
+}
+
 /* The same, for a place that always shows something (the sidebar): all is well is "Connected", kind "ok". */
 export function summarizeConnection(state) {
   return describeConnection(state) || { kind: "ok", label: "Connected", message: "Connected to the FluxDM daemon." };

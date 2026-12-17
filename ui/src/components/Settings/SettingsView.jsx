@@ -11,7 +11,7 @@ export default function SettingsView() {
       <h2 style={{fontSize:14,fontWeight:700,letterSpacing:1,marginBottom:20,color:"var(--green)"}}>SETTINGS</h2>
       <div style={{display:"flex",gap:2,marginBottom:24,borderBottom:"1px solid var(--border)",paddingBottom:0}}>
         {TABS.map(([id,label])=>(
-          <button key={id} type="button" onClick={()=>setTab(id)} aria-pressed={tab===id} style={{background:"none",border:"none",padding:"8px 16px",color:tab===id?"#fff":"var(--text-dim)",fontSize:11,cursor:"pointer",fontFamily:"monospace",borderBottom:`2px solid ${tab===id?"var(--green)":"transparent"}`}}>{label}</button>
+          <button key={id} type="button" onClick={()=>setTab(id)} aria-pressed={tab===id} style={{background:"none",border:"none",padding:"8px 16px",color:tab===id?"var(--text-strong)":"var(--text-dim)",fontSize:11,cursor:"pointer",fontFamily:"monospace",borderBottom:`2px solid ${tab===id?"var(--green)":"transparent"}`}}>{label}</button>
         ))}
       </div>
       {tab==="network"    &&<NetworkSettings/>}

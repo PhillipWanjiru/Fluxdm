@@ -4,96 +4,13 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { startShell, TOKEN_CHANNEL } = require("./shell");
+const { menuTemplate } = require("./menu");
 const { contentSecurityPolicy } = require("./security");
-
-/* A stand-in for the parts of Electron the shell uses. It does nothing but record what it is asked to do, and hands
- * the callbacks the shell registers back to the test, which calls them as Electron would. */
-function standIn({ lock = true } = {}) {
-  const seen = {
-    calls: [],
-    privileged: null,
-    ipc: new Map(),
-    appEvents: new Map(),
-    errorBoxes: [],
-    quits: 0,
-    protocolHandler: null,
-    permissionRequest: null,
-    permissionCheck: null,
-  };
-  const windows = [];
-
-  class BrowserWindow {
-    constructor(options) {
-      this.options = options;
-      this.url = null;
-      this.listeners = new Map();
-      this.openHandler = null;
-      this.minimized = false;
-      this.restored = 0;
-      this.focused = 0;
-      this.webContents = {
-        on: (name, listener) => this.listeners.set(name, listener),
-        setWindowOpenHandler: (handler) => {
-          this.openHandler = handler;
-        },
-      };
-      windows.push(this);
-    }
-    static getAllWindows() {
-      return windows;
-    }
-    loadURL(url) {
-      this.url = url;
-    }
-    isMinimized() {
-      return this.minimized;
-    }
-    restore() {
-      this.restored += 1;
-    }
-    focus() {
-      this.focused += 1;
-    }
-  }
-
-  const electron = {
-    app: {
-      requestSingleInstanceLock: () => {
-        seen.calls.push("lock");
-        return lock;
-      },
-      quit: () => {
-        seen.quits += 1;
-      },
-      on: (name, listener) => seen.appEvents.set(name, listener),
-      whenReady: () => {
-        seen.calls.push("whenReady");
-        return Promise.resolve();
-      },
-    },
-    BrowserWindow,
-    dialog: { showErrorBox: (title, text) => seen.errorBoxes.push({ title, text }) },
-    ipcMain: { handle: (channel, handler) => seen.ipc.set(channel, handler) },
-    protocol: {
-      registerSchemesAsPrivileged: (schemes) => {
-        seen.calls.push("privileged");
-        seen.privileged = schemes;
-      },
-    },
-    session: {
-      defaultSession: {
-        protocol: { handle: (scheme, handler) => (seen.protocolHandler = { scheme, handler }) },
-        setPermissionRequestHandler: (handler) => (seen.permissionRequest = handler),
-        setPermissionCheckHandler: (handler) => (seen.permissionCheck = handler),
-      },
-    },
-  };
-  return { electron, seen, windows };
-}
+const { standIn } = require("./testing/standIn");
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
-async function start(t, { dev = false, built = true, token = " s3cret\n", lock = true, platform = "linux" } = {}) {
+async function start(t, { dev = false, built = true, token = " s3cret\n", lock = true, platform = "linux", argv = [] } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fluxdm-shell-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const buildDir = path.join(dir, "build");
@@ -103,7 +20,7 @@ async function start(t, { dev = false, built = true, token = " s3cret\n", lock =
   if (token !== null) fs.writeFileSync(tokenFile, token);
 
   const fake = standIn({ lock });
-  startShell({ electron: fake.electron, dev, buildDir, tokenFile, preload: "/app/preload.js", platform });
+  startShell({ electron: fake.electron, dev, buildDir, tokenFile, preload: "/app/preload.js", platform, argv });
   await settle();
   return { ...fake, buildDir, tokenFile };
 }
@@ -146,6 +63,7 @@ test("the page runs sandboxed, without Node, with the one-function preload", asy
     webSecurity: true,
     allowRunningInsecureContent: false,
     webviewTag: false,
+    devTools: false,
   });
 });
 
@@ -298,5 +216,67 @@ test("clicking the app's icon with no window open opens one", async (t) => {
   assert.equal(windows.length, 1);
   windows.length = 0;
   seen.appEvents.get("activate")();
+  assert.equal(windows.length, 1);
+});
+
+test("only a development run has developer tools in its window", async (t) => {
+  const packaged = await start(t);
+  assert.equal(packaged.windows[0].options.webPreferences.devTools, false);
+  const dev = await start(t, { dev: true, built: false });
+  assert.equal(dev.windows[0].options.webPreferences.devTools, true);
+});
+
+test("developer tools that open in spite of that are closed again, in the package", async (t) => {
+  const packaged = await start(t);
+  packaged.windows[0].listeners.get("devtools-opened")();
+  assert.equal(packaged.windows[0].devToolsClosed, 1);
+  const dev = await start(t, { dev: true, built: false });
+  dev.windows[0].listeners.get("devtools-opened")();
+  assert.equal(dev.windows[0].devToolsClosed, 0);
+});
+
+test("the packaged app sets the menu it was given, before its window opens", async (t) => {
+  const { seen } = await start(t);
+  assert.deepEqual(seen.applicationMenu, { template: menuTemplate({ platform: "linux" }) });
+  assert.ok(seen.calls.indexOf("menu") < seen.calls.indexOf("window"));
+  const mac = await start(t, { platform: "darwin" });
+  assert.deepEqual(mac.seen.applicationMenu, { template: menuTemplate({ platform: "darwin" }) });
+});
+
+test("a development run keeps Electron's own menu", async (t) => {
+  const { seen, windows } = await start(t, { dev: true, built: false });
+  assert.equal(seen.applicationMenu, null);
+  assert.equal(seen.calls.includes("menu"), false);
+  assert.equal(windows.length, 1);
+});
+
+test("a packaged app started with a debugger says so and quits before it sets anything up", async (t) => {
+  for (const flag of ["--inspect", "--inspect-brk=0.0.0.0:9229", "--remote-debugging-port=9222", "-remote-debugging-pipe"]) {
+    const { seen, windows } = await start(t, { argv: ["--no-sandbox", flag] });
+    assert.equal(seen.errorBoxes.length, 1, flag);
+    assert.match(seen.errorBoxes[0].text, /no developer tools/, flag);
+    assert.ok(seen.errorBoxes[0].text.includes(flag.split("=")[0]), flag);
+    assert.equal(seen.quits, 1, flag);
+    assert.deepEqual(seen.calls, [], `${flag} set something up`);
+    assert.equal(seen.ipc.size, 0, flag);
+    assert.equal(windows.length, 0, flag);
+  }
+});
+
+test("the box names every debugger switch it was started with", async (t) => {
+  const { seen } = await start(t, { argv: ["--inspect=9229", "--remote-debugging-port=9222"] });
+  assert.match(seen.errorBoxes[0].text, /--inspect and --remote-debugging-port/);
+});
+
+test("other switches do not stop the packaged app", async (t) => {
+  const { seen, windows } = await start(t, { argv: ["--no-sandbox", "--disable-gpu", "--enable-features=Foo"] });
+  assert.equal(seen.errorBoxes.length, 0);
+  assert.equal(seen.quits, 0);
+  assert.equal(windows.length, 1);
+});
+
+test("a development run may be started with a debugger", async (t) => {
+  const { seen, windows } = await start(t, { dev: true, built: false, argv: ["--inspect=9229", "--remote-debugging-port=9222"] });
+  assert.equal(seen.errorBoxes.length, 0);
   assert.equal(windows.length, 1);
 });

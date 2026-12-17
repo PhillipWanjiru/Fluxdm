@@ -15,7 +15,7 @@ import { selectAllDownloads } from "../../store/downloadsSlice";
 
 export const REFRESH_MS = 10000;
 
-const alertBox = { marginBottom: 12, padding: "8px 10px", background: "rgba(244,74,74,0.08)", border: "1px solid var(--red)", borderRadius: 6, color: "var(--red)", fontSize: 11, wordBreak: "break-word" };
+const alertBox = { marginBottom: 12, padding: "8px 10px", background: "var(--red-bg)", border: "1px solid var(--red)", borderRadius: 6, color: "var(--red)", fontSize: 11, wordBreak: "break-word" };
 
 export default function SchedulerView() {
   const downloads = useSelector(selectAllDownloads);
@@ -94,7 +94,7 @@ export default function SchedulerView() {
 
       {problem && <div role="alert" style={alertBox}>{problem}</div>}
       {loadError && (
-        <div role="alert" style={{ ...alertBox, color: "var(--amber)", borderColor: "var(--amber)", background: "rgba(244,196,74,0.06)" }}>
+        <div role="alert" style={{ ...alertBox, color: "var(--amber)", borderColor: "var(--amber)", background: "var(--amber-bg)" }}>
           {tasks === null ? "Could not load the schedule" : "Could not refresh the schedule"}: {loadError}
         </div>
       )}

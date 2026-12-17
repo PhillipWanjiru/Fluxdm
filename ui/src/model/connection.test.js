@@ -1,4 +1,4 @@
-import { Core, Link, describeConnection, summarizeConnection } from "./connection";
+import { Core, Link, describeConnection, isStale, summarizeConnection } from "./connection";
 
 const state = (over) => ({ link: Link.LIVE, core: Core.UP, coreReason: "", syncError: "", ...over });
 
@@ -60,5 +60,26 @@ describe("summarizeConnection", () => {
   test("is connected, kind ok, when there is nothing to say", () => {
     expect(summarizeConnection(state())).toEqual({ kind: "ok", label: "Connected", message: "Connected to the FluxDM daemon." });
     expect(summarizeConnection(state({ core: Core.UNKNOWN })).kind).toBe("ok");
+  });
+});
+
+describe("isStale", () => {
+  test("is not, while the feed is live and the core is up or not known to be down", () => {
+    expect(isStale(state())).toBe(false);
+    expect(isStale(state({ core: Core.UNKNOWN }))).toBe(false);
+  });
+
+  test("is, whatever is known of the core, while the feed is not live", () => {
+    for (const link of [Link.CONNECTING, Link.OFFLINE, Link.UNAUTHORIZED]) {
+      for (const core of [Core.UNKNOWN, Core.UP, Core.DOWN]) expect(isStale(state({ link, core }))).toBe(true);
+    }
+  });
+
+  test("is, while the daemon says its core is down", () => {
+    expect(isStale(state({ core: Core.DOWN }))).toBe(true);
+  });
+
+  test("does not mind why the list could not be loaded", () => {
+    expect(isStale(state({ syncError: "The daemon is not ready." }))).toBe(false);
   });
 });
