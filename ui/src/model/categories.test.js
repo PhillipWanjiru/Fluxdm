@@ -1,4 +1,4 @@
-import { categoryFinder, categoryFromDaemon, countByCategory, inCategory } from "./categories";
+import { categoryFinder, categoryFromDaemon, countByCategory, folderFor, inCategory } from "./categories";
 import { daemonCategories, daemonCategory } from "../testing/fixtures";
 
 const categories = () => daemonCategories().map(categoryFromDaemon);
@@ -175,5 +175,50 @@ describe("inCategory", () => {
   test("a category that is not there keeps nothing", () => {
     const keep = inCategory(categories(), 99);
     expect(["a.zip", "d.bin"].some((name) => keep({ name }))).toBe(false);
+  });
+});
+
+describe("where a file is offered to go", () => {
+  const withFolders = (...specs) =>
+    specs.map(([id, name, savePath, extensions]) => categoryFromDaemon(daemonCategory({ id, name, savePath, extensions })));
+  const offer = (file, list = categories(), fallback = "~/Downloads") => folderFor(categoryFinder(list), file, fallback);
+
+  test("is the folder of the category the name is in, and that category", () => {
+    const list = categories();
+    expect(offer("film.mp4", list)).toEqual({ folder: "~/Videos", category: list[0] });
+    expect(offer("song.FLAC", list)).toEqual({ folder: "~/Music", category: list[1] });
+    expect(offer("paper.pdf", list).category).toBe(list[2]); /* the one in the list, not a copy of it */
+  });
+
+  test("is the fallback, and no category, when the category has no folder", () => {
+    expect(offer("backup.zip")).toEqual({ folder: "~/Downloads", category: null });
+    expect(offer("a.tar.gz", categories(), "/data/dl")).toEqual({ folder: "/data/dl", category: null });
+    expect(offer("setup.iso").category).toBeNull();
+  });
+
+  test("is the fallback when no category takes the name", () => {
+    const onlyVideo = withFolders([1, "Video", "~/Videos", [".mp4"]]);
+    expect(offer("readme.txt", onlyVideo)).toEqual({ folder: "~/Downloads", category: null });
+    expect(offer("film.mp4", [])).toEqual({ folder: "~/Downloads", category: null });
+  });
+
+  test("is the folder of the category that takes the rest, for a file that fits no extension", () => {
+    const list = withFolders([1, "Video", "~/Videos", [".mp4"]], [2, "Misc", "~/Misc", []]);
+    expect(offer("readme", list)).toEqual({ folder: "~/Misc", category: list[1] });
+    expect(offer("film.mp4.part", list)).toEqual({ folder: "~/Misc", category: list[1] });
+  });
+
+  test("is the fallback for a name that is not there yet, though the category that takes the rest has a folder", () => {
+    const list = withFolders([1, "Misc", "~/Misc", []]);
+    expect(offer("", list)).toEqual({ folder: "~/Downloads", category: null });
+  });
+
+  test("gives the fallback back as it was given, even an empty one", () => {
+    expect(offer("x.bin", [], "")).toEqual({ folder: "", category: null });
+  });
+
+  test("gives the folder as it was written", () => {
+    const list = withFolders([1, "Video", "~/Videos/", [".mp4"]]);
+    expect(offer("a.mp4", list).folder).toBe("~/Videos/");
   });
 });

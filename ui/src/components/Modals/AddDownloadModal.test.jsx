@@ -1,21 +1,31 @@
 import React from "react";
-import { act, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Provider } from "react-redux";
 import { makeStore } from "../../store";
 import { initialSettings } from "../../store/settingsSlice";
+import { categoriesLoaded, readStarted } from "../../store/categoriesSlice";
 import { selectAllDownloads } from "../../store/downloadsSlice";
 import AddDownloadModal from "./AddDownloadModal";
 import { start } from "../../api/downloads";
 import { ApiError } from "../../api/errors";
+import { categoryFromDaemon } from "../../model/categories";
 import { fromDaemon } from "../../model/downloads";
 import { SEGMENT_CHOICES } from "../../model/destination";
-import { daemonDownload } from "../../testing/fixtures";
+import { daemonCategories, daemonCategory, daemonDownload } from "../../testing/fixtures";
 
 jest.mock("../../api/downloads");
 
-function setup(settings = {}) {
+/* The store has been told what the daemon answered to GET /api/categories. */
+const load = (store, raw) => {
+  store.dispatch(readStarted());
+  store.dispatch(categoriesLoaded({ items: raw.map(categoryFromDaemon), version: store.getState().categories.version }));
+};
+
+/* categories: what the daemon has told the app (the default is that it has not been asked yet). */
+function setup(settings = {}, { categories = null } = {}) {
   const store = makeStore({ settings: { ...initialSettings, ...settings } });
+  if (categories) load(store, categories);
   const onClose = jest.fn();
   const user = userEvent.setup();
   render(
@@ -29,6 +39,11 @@ function setup(settings = {}) {
 const url = () => screen.getByLabelText("URL");
 const dir = () => screen.getByLabelText("SAVE TO FOLDER");
 const name = () => screen.getByLabelText("FILE NAME");
+const whose = () => screen.queryByText(/^Folder of the category/);
+const rename = async (user, file) => {
+  await user.clear(name());
+  await user.type(name(), file);
+};
 const startButton = () => screen.getByRole("button", { name: /start download/i });
 
 beforeEach(() => {
@@ -128,6 +143,42 @@ describe("the new-download dialog", () => {
     finish(fromDaemon(daemonDownload({ id: 3 })));
   });
 
+  test("ignores a form that is sent again while the daemon is answering, by a way round the disabled button", async () => {
+    let finish;
+    start.mockReturnValue(new Promise((resolve) => (finish = resolve)));
+    const { user, onClose } = setup();
+    await user.type(url(), "https://example.com/a.zip");
+    await user.click(startButton());
+    expect(screen.getByRole("button", { name: /starting/i })).toBeDisabled();
+
+    fireEvent.submit(url()); /* what a script, or a browser that does not honour a disabled button, would do */
+    expect(start).toHaveBeenCalledTimes(1);
+
+    await act(async () => finish(fromDaemon(daemonDownload({ id: 4 }))));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  test("takes the old refusal away while the same form is sent again", async () => {
+    let finish;
+    start.mockRejectedValueOnce(new ApiError("another download is already using /home/u/Downloads/a.zip", { kind: "conflict", status: 409 }));
+    start.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
+    const { user } = setup();
+    await user.type(url(), "https://example.com/a.zip");
+    await user.click(startButton());
+    expect(await screen.findByRole("alert")).toHaveTextContent("another download is already using /home/u/Downloads/a.zip");
+
+    await user.click(startButton()); /* nothing was changed, so nothing but the new request takes the refusal away */
+    expect(screen.getByRole("button", { name: /starting/i })).toBeDisabled();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    await act(async () => finish(fromDaemon(daemonDownload({ id: 5 }))));
+  });
+
+  test("does not let the browser send the form itself", () => {
+    setup();
+    expect(fireEvent.submit(url())).toBe(false); /* false: the event was cancelled, so the page is not left */
+  });
+
   test("Escape and Cancel close it", async () => {
     const first = setup();
     await first.user.keyboard("{Escape}");
@@ -179,5 +230,175 @@ describe("the new-download dialog", () => {
     expect(screen.getByRole("button", { name: "Close" })).toBeEnabled();
     await user.click(screen.getByRole("button", { name: "Close" }));
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("the folder it offers", () => {
+  const FILM = "https://example.com/pub/film.mp4";
+
+  test("is the folder of the category the file name is in, and says whose it is", async () => {
+    const { user } = setup({}, { categories: daemonCategories() });
+    await user.type(url(), FILM);
+    expect(dir()).toHaveValue("~/Videos");
+    expect(whose()).toHaveTextContent("Folder of the category “Video”");
+    expect(whose()).toHaveAttribute("title", "Folder of the category “Video”"); /* in full, for when the line is cut short */
+    expect(dir()).toHaveAccessibleDescription("Folder of the category “Video”");
+    expect(screen.getByText("→ ~/Videos/film.mp4")).toBeInTheDocument();
+  });
+
+  test("follows the file name as it changes", async () => {
+    const { user } = setup({}, { categories: daemonCategories() });
+    await user.type(url(), FILM);
+    expect(dir()).toHaveValue("~/Videos");
+
+    await rename(user, "song.MP3");
+    expect(dir()).toHaveValue("~/Music");
+    expect(whose()).toHaveTextContent("Folder of the category “Audio”");
+
+    await rename(user, "paper.pdf");
+    expect(dir()).toHaveValue("~/Documents");
+    expect(screen.getByText("→ ~/Documents/paper.pdf")).toBeInTheDocument();
+  });
+
+  test("looks at the name without the spaces round it", async () => {
+    const { user } = setup({}, { categories: daemonCategories() });
+    await user.type(url(), "https://example.com/pub/");
+    await user.type(name(), "  film.mp4  ");
+    expect(dir()).toHaveValue("~/Videos");
+  });
+
+  test("is the default folder from the settings when the category has no folder, and says nothing", async () => {
+    const { user } = setup({ downloadDir: "/data/dl" }, { categories: daemonCategories() });
+    await user.type(url(), "https://example.com/backup.zip");
+    expect(dir()).toHaveValue("/data/dl");
+    expect(whose()).not.toBeInTheDocument();
+    expect(dir()).not.toHaveAttribute("aria-describedby");
+  });
+
+  test("goes back to the default folder when the name moves to a category that has none", async () => {
+    const { user } = setup({}, { categories: daemonCategories() });
+    await user.type(url(), FILM);
+    expect(dir()).toHaveValue("~/Videos");
+    await rename(user, "film.zip");
+    expect(dir()).toHaveValue("~/Downloads");
+    expect(whose()).not.toBeInTheDocument();
+  });
+
+  test("is the default folder for a file that no category takes", async () => {
+    const onlyVideo = [daemonCategory({ id: 1, name: "Video", savePath: "~/Videos", extensions: [".mp4"] })];
+    const { user } = setup({}, { categories: onlyVideo });
+    await user.type(url(), "https://example.com/readme.txt");
+    expect(dir()).toHaveValue("~/Downloads");
+    expect(whose()).not.toBeInTheDocument();
+  });
+
+  test("is the folder of the category that takes the rest for a file that fits no extension, once it has a name", async () => {
+    const rest = [
+      daemonCategory({ id: 1, name: "Video", savePath: "~/Videos", extensions: [".mp4"] }),
+      daemonCategory({ id: 2, name: "Misc", savePath: "~/Misc", extensions: [] }),
+    ];
+    const { user } = setup({}, { categories: rest });
+    expect(dir()).toHaveValue("~/Downloads"); /* nothing is named yet, so nothing is in Misc */
+    await user.type(url(), "https://example.com/readme");
+    expect(dir()).toHaveValue("~/Misc");
+    expect(whose()).toHaveTextContent("Folder of the category “Misc”");
+    await user.clear(name());
+    expect(dir()).toHaveValue("~/Downloads");
+    expect(whose()).not.toBeInTheDocument();
+  });
+
+  test("is the default folder until the daemon has been asked, and the categories are used when they arrive", async () => {
+    const { store, user } = setup();
+    await user.type(url(), FILM);
+    expect(dir()).toHaveValue("~/Downloads");
+    expect(whose()).not.toBeInTheDocument();
+
+    act(() => load(store, daemonCategories()));
+    expect(dir()).toHaveValue("~/Videos");
+    expect(whose()).toHaveTextContent("Folder of the category “Video”");
+  });
+
+  test("uses a category the user changed while the dialog is open", async () => {
+    const { store, user } = setup({}, { categories: daemonCategories() });
+    await user.type(url(), FILM);
+    expect(dir()).toHaveValue("~/Videos");
+    act(() => load(store, daemonCategories().map((c) => (c.name === "Video" ? { ...c, savePath: "~/Films" } : c))));
+    expect(dir()).toHaveValue("~/Films");
+  });
+
+  test("is the user's own from the first key they press in the field", async () => {
+    const { user } = setup({}, { categories: daemonCategories() });
+    await user.type(url(), FILM);
+    await user.clear(dir());
+    await user.type(dir(), "/data/mine");
+    expect(whose()).not.toBeInTheDocument();
+    expect(dir()).not.toHaveAttribute("aria-describedby");
+
+    await rename(user, "song.mp3");
+    expect(dir()).toHaveValue("/data/mine");
+    expect(screen.getByText("→ /data/mine/song.mp3")).toBeInTheDocument();
+  });
+
+  test("is the user's own even when it is the one offered", async () => {
+    const { user } = setup({}, { categories: daemonCategories() });
+    await user.type(url(), FILM);
+    await user.type(dir(), "s"); /* ~/Videoss */
+    await user.type(dir(), "{Backspace}");
+    expect(dir()).toHaveValue("~/Videos");
+    await rename(user, "song.mp3");
+    expect(dir()).toHaveValue("~/Videos");
+  });
+
+  test("stays empty once the user has emptied it, and the dialog says a folder is needed", async () => {
+    const { user } = setup({}, { categories: daemonCategories() });
+    await user.type(url(), FILM);
+    await user.clear(dir());
+    expect(dir()).toHaveValue("");
+
+    await rename(user, "song.mp3");
+    expect(dir()).toHaveValue("");
+    await user.click(startButton());
+    expect(screen.getByRole("alert")).toHaveTextContent("Choose a folder to save to.");
+    expect(dir()).toHaveAttribute("aria-invalid", "true");
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  test("is where the download goes", async () => {
+    start.mockResolvedValue(fromDaemon(daemonDownload({ id: 7 })));
+    const { user, onClose } = setup({}, { categories: daemonCategories() });
+    await user.type(url(), FILM);
+    await user.click(screen.getByRole("button", { name: "4×" }));
+    await user.click(startButton());
+
+    expect(start).toHaveBeenCalledWith({ url: FILM, filePath: "~/Videos/film.mp4", segments: 4 });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  test("is where the download goes when it was the user's choice, too", async () => {
+    start.mockResolvedValue(fromDaemon(daemonDownload({ id: 8 })));
+    const { user } = setup({}, { categories: daemonCategories() });
+    await user.type(url(), FILM);
+    await user.clear(dir());
+    await user.type(dir(), "/data/mine/");
+    await user.click(startButton());
+    expect(start).toHaveBeenCalledWith(expect.objectContaining({ filePath: "/data/mine/film.mp4" }));
+  });
+
+  test("a folder that ends in a slash is joined as the default is", async () => {
+    const slash = [daemonCategory({ id: 1, name: "Video", savePath: "~/Videos/", extensions: [".mp4"] })];
+    const { user } = setup({}, { categories: slash });
+    await user.type(url(), FILM);
+    expect(dir()).toHaveValue("~/Videos/");
+    expect(screen.getByText("→ ~/Videos/film.mp4")).toBeInTheDocument();
+  });
+
+  test("the daemon's refusal is shown beside the offered folder, and the folder is kept for another try", async () => {
+    start.mockRejectedValue(new ApiError("another download is already using /home/u/Videos/film.mp4", { kind: "conflict", status: 409 }));
+    const { user } = setup({}, { categories: daemonCategories() });
+    await user.type(url(), FILM);
+    await user.click(startButton());
+    expect(await screen.findByRole("alert")).toHaveTextContent("another download is already using /home/u/Videos/film.mp4");
+    expect(dir()).toHaveValue("~/Videos");
+    expect(whose()).toBeInTheDocument();
   });
 });

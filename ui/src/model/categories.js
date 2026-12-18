@@ -10,6 +10,8 @@
  *   - a name that is only an extension (.mp4) is a hidden file and has none
  *   - a file that fits no extension goes to the category with no extensions, if there is one, and to none otherwise
  *
+ * folderFor is the same rule seen from the new-download dialog: the folder that a name is offered, and whose it is.
+ *
  * A category is { id, name, folder, extensions }: the folder is null when it has none (the daemon calls it savePath),
  * and the extensions are in the daemon's one form, lower case with their dot. */
 
@@ -86,4 +88,13 @@ export function inCategory(categories, id) {
     const category = find(download.name);
     return category !== null && category.id === id;
   };
+}
+
+/* Where a download with this file name is offered to go: the folder of the category its name puts it in, or `fallback`
+ * (the default folder from the settings) when there is none: the name is empty, no category takes it, or the category
+ * has no folder. `find` is categoryFinder(categories). `category` is the one the folder is from, or null when it is the
+ * fallback, so that the dialog can say where the folder comes from. */
+export function folderFor(find, fileName, fallback) {
+  const category = fileName === "" ? null : find(fileName);
+  return category !== null && category.folder !== null ? { folder: category.folder, category } : { folder: fallback, category: null };
 }
