@@ -115,7 +115,7 @@ core's log for sanitizer reports and fails if it finds any. Sanitized binaries a
 
 ## How the daemon is tested
 
-`tests/run_daemon_tests.sh` needs only a JDK. It runs five suites:
+`tests/run_daemon_tests.sh` needs only a JDK. It runs six suites:
 
 | Suite | What it covers |
 |---|---|
@@ -123,6 +123,7 @@ core's log for sanitizer reports and fails if it finds any. Sanitized binaries a
 | `QueueServiceTest` | Who may run: slots tracked by id, priority order, idempotent release, adoption |
 | `CoreIPCClientTest` | The wire protocol from the client's side: reply versus event matching, ordering, timeouts, reconnects, protocol abuse |
 | `DownloadServiceTest` | The download logic against a scripted fake core: validation, queueing, pause / resume / cancel, error handling, recovery after a core or daemon restart, the scheduler, the bandwidth service |
+| `CategoryServiceTest` | The categories: what a name, a folder and an extension may be (names told apart as a person reads them, the limits, the joiners that stay), what is refused with a 400 and what with a 409, that a refused request changes nothing, and the six a first start makes, which `db/seeds/defaults.sql` lists too |
 | `DaemonE2ETest` | The same classes against the **real** `fluxdm-core` and a local HTTP server: queueing, pause / resume, cancel, checksums, `kill -9` of the core, a daemon restart that adopts the running core. About 40 s; skip with `--no-e2e`. |
 
 **How the daemon compiles without Spring.** `tests/java/stubs/` holds minimal stand-ins for the few
@@ -177,7 +178,7 @@ Four commands in `ui/`, all run by the `ui` job in CI. None needs Electron's bin
 | Command | What it checks |
 |---|---|
 | `npm run lint` | ESLint over the sources, the tests, `electron/` and `public/`, with no warnings allowed |
-| `npm test -- --watchAll=false` | The Jest suites (jsdom, React Testing Library): 930 tests in 50 suites |
+| `npm test -- --watchAll=false` | The Jest suites (jsdom, React Testing Library): 1231 tests in 59 suites |
 | `npm run test:electron` | The Electron shell's rules with `node --test`: 72 tests against a stand-in for Electron |
 | `npm run build` | The production build, which treats lint warnings as errors (`CI=true`) |
 

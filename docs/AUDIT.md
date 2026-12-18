@@ -266,6 +266,8 @@ The milestone is met, with two notes: the API now needs the token (`curl -H "Aut
 - 989 checks in five suites: the API's guard (379), the queue (45), the IPC client (110), the download service
   (284) and an end-to-end suite against the real core (171). Twelve rounds of the four fast suites, 48 runs, all
   passed.
+- Added since, with the categories (decision 4): a sixth suite, `CategoryServiceTest`, of 268 checks. It was checked
+  to be able to fail: 132 deliberate breakages of `CategoryService`, one at a time, and each made a check fail.
 - Reading the daemon for log statements that print a URL: none does, except through a core message, which phase 1
   now redacts.
 
@@ -286,6 +288,18 @@ The milestone is met, with two notes: the API now needs the token (`curl -H "Aut
    in the end-to-end suite; the new ones pass there, and still fail when the slot is never given back. The service
    is unchanged. (`getStats` reads its counts without the lock too; the gap is a few microseconds and the result is
    a display.)
+3. *Categories were an entity nothing used (P3-03).* `feat(daemon): add categories: list, create, update and
+   delete`. Decision 4 asked for them to be built, so they are: `GET` and `POST /api/categories` and `PUT` and
+   `DELETE /api/categories/{id}` keep a name, an optional folder and the extensions that belong to the category, and
+   a first start makes six (Video, Audio, Documents, Compressed, Software and General). A download is not stored with
+   a category: its file name decides, by the longest extension that fits, so changing the categories also files the
+   downloads there already are and nothing has to be migrated. What a category may hold is checked in one place
+   (`CategoryService`) before anything is changed, so a refused request leaves the list as it was. Reading the
+   first version found two gaps, fixed before it was committed: a name could be made to look like another with
+   zero-width, full-width or differently composed characters (names are now compared as a person reads them, so the
+   case, the compatibility forms and the joiners do not count), and there was no limit on how many categories there
+   could be (now 64). Two names that look alike in different alphabets, a Latin a and a Cyrillic а, are still two
+   names: telling them apart needs the Unicode confusables tables, which the Java library does not have.
 
 **Found and left.**
 
@@ -297,7 +311,9 @@ The milestone is met, with two notes: the API now needs the token (`curl -H "Aut
   `Download` entity does not have, and lacks `bandwidth_limit` and the `schedule_tasks` table, which it does. The
   schema the daemon uses is whatever Hibernate makes of the entities (`spring.jpa.hibernate.ddl-auto=update`). Not
   checked: that Spring really would not run `schema.sql` (it needs Maven, below) (P3-01, P3-02).
-- `model/Category` is an entity nothing uses; `ddl-auto=update` would create its table (P3-03).
+- `db/migrations/003_categories.sql` adds a `downloads.category_id` that nothing uses, because a download is not
+  stored with a category. The first Flyway migration (P3-01) leaves it out. `db/seeds/defaults.sql` lists the same
+  six categories as the service, and `CategoryServiceTest` compares the two.
 - The default log level is `DEBUG` for `com.fluxdm` (P3-04), and the default core path is
   `~/Desktop/fluxdm/core/fluxdm-core` (P3-05).
 - A URL with a password is stored as given, in a database under `~/.fluxdm`, which is private to the user
@@ -305,6 +321,21 @@ The milestone is met, with two notes: the API now needs the token (`curl -H "Aut
 - The Java side of the IPC is not checked against the C headers by a test that reads them; the end-to-end suite
   runs the real core, which covers behaviour (P3-09).
 - The STOMP broker sends no heartbeats (ROADMAP).
+- Found in the daemon's code while the categories were being written, and not part of them. They come from reading
+  it: none has a test yet, and none was run against Spring and SQLite, which this sandbox cannot build.
+  - A schedule task has no end when its download is gone: `SchedulerService.tick` counts it as fired and sets a
+    repeating one again, for ever, with a warning each time (P3-13).
+  - A download that was queued and then paused never reached the core, yet removing it asks the core, and is
+    refused with a 503 while the core is down (`DownloadService.cancel`, P3-14).
+  - `removeLeftovers` goes by path. Only pending, running and paused downloads count as using a path, so a newer
+    download can have taken the path of a failed one, and removing the failed one deletes the newer one's partial
+    file when a `.fluxpart` checkpoint sits next to it (P3-15).
+  - `tick` reads a task, resumes its download (which can wait for the core) and saves the task. A task that was
+    deleted in between is saved again (P3-16), and a repeating task is set to run `repeatSecs` after the daemon's
+    clock, so a clock that jumped far ahead parks it until then (P3-17).
+  - Removing a finished download does not tell the core, which keeps it for ten minutes. If SQLite hands the id of a
+    removed download to the next one, which depends on the table Hibernate writes and was not checked, a reconnect
+    in those ten minutes could mark a new, paused download done (`reconcile`, P3-18).
 
 **Left to do in this phase.** A schema strategy (Flyway, see [Decisions](#decisions)), the defaults above,
 and starting on boot (phase 7). The daemon was built with `javac` against stand-ins; see [What this audit could not
@@ -367,8 +398,9 @@ Phase 5" (P5-04), and is now a choice of Dark, Light or Match system (fixed on `
    now asserts what does not depend on timing. With the retry delay forced to 1 ms the old assertion failed 150 of
    150 times and the new one passed 150 of 150.
 
-**Found and left.** Electron and the toolchain (P5-01, P5-02), the inline styles (P5-06) and the categories (P5-05,
-P3-03) are open still. The rest was open when the audit was written and is fixed since, on `feat/shell-ui`.
+**Found and left.** Electron and the toolchain (P5-01, P5-02) and the inline styles (P5-06) are open still. The rest
+was open when the audit was written and is fixed since, on `feat/shell-ui` and, for the categories, on
+`feat/categories`.
 
 - Electron 29 is out of support, and so is the toolchain that builds the UI (`react-scripts`) (P5-01, P5-02).
 - There was no React error boundary: an exception while rendering, from whatever cause, blanked the window and
@@ -376,8 +408,22 @@ P3-03) are open still. The rest was open when the audit was written and is fixed
   handlers, promises nobody awaits) are not caught by React, and not by this.
 - `tray.js` and three API wrappers were unused, and so were three shared components (`Button`, `Tooltip` and
   `ProgressBar`, found while looking) and a stylesheet (`animations.css`): all are removed (P5-05). The categories
-  sidebar (`CategoryList.jsx`) is still an empty stub; the `categories` feature exists in the daemon's model, the SQL
-  seeds and the sidebar, and nowhere as a working feature. It is to be built, not deleted (decision 4).
+  sidebar (`CategoryList.jsx`) was an empty stub; it is the list of the categories now (decision 4, below).
+- The categories (decision 4, P3-03), on `feat/categories`: the sidebar lists them with a count each and a click
+  narrows the downloads to one; a Categories tab in Settings adds, changes and deletes them; and the new-download
+  dialog offers the folder of the category its file name puts the download in, until the user types a folder of their
+  own. What a category may hold is checked in the interface too, so a mistake is shown beside the field, and those
+  checks must not be stricter than the daemon's. For characters that was measured: the daemon's own methods and the
+  interface's were run over every code point in twelve places of a name, a folder and an extension, 13,369,344 cases,
+  and the interface refused none that the daemon takes and none for another reason than the daemon's. It takes
+  7,423,826 that the daemon refuses: 7,423,785 are code points that Java 21's Unicode tables (15.0) have no meaning
+  for, which the interface leaves to the daemon because a browser's tables may be newer than the JDK's, and 41 are
+  separators that the interface splits a list of extensions at. That comparison was a throw-away and is not in the
+  repository; the limits on length have unit tests only. There is no folder picker yet, so a category's folder is
+  typed (P5-09). Checked: lint with no warnings, 1231 Jest tests in 59 suites, and 289 deliberate breakages of the new
+  interface code, one at a time, each of which made a test fail in the end. Seven were not noticed at first and each
+  got a test; three could not change what the code does (two were dropped and, in the third, the code that could not
+  matter was removed).
 - Styling lives in long inline `style` props (P5-06). That stays open, but the colours are no longer in them: each is a
   name in `tokens.css` with a value for each look, and a test fails for a colour typed anywhere else.
 - Also listed in the ROADMAP's audit candidates, and fixed: the default menu with Developer Tools (the packaged app
@@ -456,10 +502,11 @@ the address.
 **Defaults that suit development and not a release.** `DEBUG` logging, `ddl-auto=update` and a core path under one
 person's desktop. (An Electron menu with Developer Tools was a fourth; the packaged app has none now.)
 
-**Stubs, placeholders and dead code, in one list.** `model/Category`, the `categories` SQL and
-`CategoryList.jsx`; the SQL under `db/` and `schema.sql` in the daemon's resources; three one-line files in the
-extension; the engine layer as a whole until it is used. (`electron/tray.js`, three API wrappers, the placeholder
-`AppearanceSettings` and, found later, three shared components and a stylesheet were on the list and are gone.)
+**Stubs, placeholders and dead code, in one list.** The SQL under `db/` and `schema.sql` in the daemon's resources
+(with the `downloads.category_id` that `003_categories.sql` adds and nothing uses); three one-line files in the
+extension; the engine layer as a whole until it is used. (`model/Category`, the categories SQL and `CategoryList.jsx`
+were on the list and are in use now. `electron/tray.js`, three API wrappers, the placeholder `AppearanceSettings`
+and, found later, three shared components and a stylesheet were on it and are gone.)
 
 **What the CI does not yet do.** Build or install a release; run a fuzzer; measure coverage; run `clang-tidy`,
 `cppcheck`, SpotBugs, a Python linter or `npm audit`; check dependencies for advisories on the Java side; pin its
@@ -581,7 +628,7 @@ where two choices are both safe, take the one that can be undone.
 | 1 | The engine layer | The recommendation: it is not shipped as it is | The C++ engine stays in the tree as a frozen prototype: it is not built into the core, the daemon or any package, and the README says so. `SegmentManager` and `AdaptiveTuner` are integrated into the core's rebalancing only if the [benchmark](ROADMAP.md#next) shows a gap they close. BitTorrent is out of 1.0, and P2-02, P2-04, P2-05 and P2-07 wait with it. |
 | 2 | FTP and QUIC | The recommendation: both are dropped from the plan | Removed from the plan (P2-06). The limitations table already says HTTP/1.1 and HTTPS only. |
 | 3 | Schema management | The recommendation: Flyway, with `ddl-auto=validate` | P3-01 and P3-02 are one piece of work: migrations that build the schema the entities describe, replayed in CI, and a daemon that refuses to start on a schema it does not recognise. |
-| 4 | Categories | Implement them | The maintainer asked for them to be explained before any were deleted. A category is a name, a default folder and a list of file extensions, the way other download managers file what they fetch. Today it is a stub component that renders an empty `div`, an entity nothing uses, a table, a migration and seed rows. Implemented, a download with no category behaves exactly as it does now, and deleting the pieces later is one commit, so the choice costs nothing to undo. P3-03 and the first half of P5-05 become that feature. |
+| 4 | Categories | Implement them | The maintainer asked for them to be explained before any were deleted. A category is a name, a default folder and a list of file extensions, the way other download managers file what they fetch. When the audit was written it was a stub component that rendered an empty `div`, an entity nothing used, a table, a migration and seed rows. Implemented, a download with no category behaves exactly as it does now, and deleting the pieces later is one commit, so the choice costs nothing to undo. P3-03 and the first half of P5-05 became that feature, on `feat/categories`: a download is not stored with a category, its file name decides, so it behaves as before until a category is set up, and the pieces can still be taken out one at a time. |
 | 5 | Credentials in URLs | Kept as given in the daemon's database | The database lives in a directory only its user can enter and is created readable by its user alone (to do, with the daemon's defaults). A password is never returned by the API, sent in an event, written to a log or shown in an error message, and each of those exits gets a test (to do, P3-06). |
 | 6 | Browsers | Chromium-family browsers and Firefox | A manifest and a test for each; the hand-off is the same code (P6-04). |
 | 7 | Developer Tools | None in the packaged app | No menu entry or shortcut opens them, and the shell refuses `openDevTools`. The UI is debugged in an ordinary browser against the development server (P5-08). Done, on `feat/shell-ui`. |
@@ -613,7 +660,7 @@ two, L a week or more.
 | P2-07 | 1.0 | M | deferred with BitTorrent | Tracker requests (HTTP, UDP) have no test |
 | P3-01 | 1.0 | M | decided: Flyway | The SQL under `db/` does not build the schema and contradicts the entities |
 | P3-02 | 1.0 | M | decided: Flyway | `ddl-auto=update` decides the schema at start-up; there is no upgrade path |
-| P3-03 | Polish | S | decided: implement | `Category` is an unused entity |
+| P3-03 | Polish | S | fixed (`feat/categories`) | `Category` is an unused entity: implemented (decision 4) |
 | P3-04 | 1.0 | S | open | Default log level is `DEBUG` |
 | P3-05 | Blocker | S | open | Default core path is `~/Desktop/fluxdm/core/fluxdm-core` |
 | P3-06 | 1.0 | M | decided: kept as given | A URL's password is stored as given in the database |
@@ -623,12 +670,18 @@ two, L a week or more.
 | P3-10 | Blocker | M | open | Not checked in the sandbox: the Spring wiring; keep CI's `daemon` job required |
 | P3-11 | Blocker | M | open | The daemon does not start on boot (phase 7's unit) |
 | P3-12 | Polish | S | open | What the daemon answers to SockJS's credentialed `GET /ws/info` from the development server's origin (`http://localhost:3000`) is unchecked; only the built app's `app://-` was run by hand (ROADMAP) |
+| P3-13 | Polish | S | open | A schedule task has no end when its download is gone: it counts as fired, and a repeating one is set again for ever (`SchedulerService.tick`) |
+| P3-14 | Polish | S | open | Removing a download that was queued and paused, and so never reached the core, asks the core and is refused with a 503 while it is down (`DownloadService.cancel`) |
+| P3-15 | Polish | S | open | `removeLeftovers` goes by path: removing a failed download can delete the partial file of a newer one that took its path |
+| P3-16 | Polish | S | open | A task deleted while `tick` is resuming its download is saved again afterwards |
+| P3-17 | Polish | S | open | A repeating task is set `repeatSecs` after the daemon's clock, so a clock that jumped far ahead parks it until then |
+| P3-18 | Polish | S | open | Removing a finished download does not tell the core, which keeps it ten minutes; `reconcile` could mark a new download with the same id done, if SQLite hands the id out again (not checked) |
 | P4-01 | 1.0 | L | open | The whole capture build order (ROADMAP 3, 4, 5) and its measurements |
 | P5-01 | Blocker | L | open | Electron 29 is out of support; recharts 2 is deprecated (move to 3) |
 | P5-02 | 1.0 | L | open | `react-scripts` is unmaintained and carries 35 of the 37 packages `npm audit` flags, all build and test tools: move to Vite |
 | P5-03 | 1.0 | S | fixed (`feat/shell-ui`) | No React error boundary |
 | P5-04 | Polish | S | fixed (`feat/shell-ui`) | The Appearance tab is a placeholder that mentions "Phase 5" |
-| P5-05 | Polish | S | fixed (`feat/shell-ui`), but for `CategoryList.jsx` | Unused: `CategoryList.jsx` (to become the categories sidebar, P3-03), `tray.js`, three API wrappers; found on the way: `Button`, `Tooltip`, `ProgressBar` and `animations.css` |
+| P5-05 | Polish | S | fixed (`feat/shell-ui`, `feat/categories`) | Unused: `CategoryList.jsx` (to become the categories sidebar, P3-03), `tray.js`, three API wrappers; found on the way: `Button`, `Tooltip`, `ProgressBar` and `animations.css` |
 | P5-06 | Polish | M | open | Styles are inline in the JSX (the colours are not any more: each is a named token, and a test keeps it so) |
 | P5-07 | Polish | M | fixed (`feat/shell-ui`) | Contrast of dim text, shared modal, focus return (ROADMAP); the edges of fields, the focus ring and motion came with it |
 | P5-08 | 1.0 | S | fixed (`feat/shell-ui`) | The packaged menu has Developer Tools (ROADMAP); decided: none at all |

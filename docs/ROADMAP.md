@@ -145,13 +145,15 @@ Candidates found so far: a list to start from, not the audit.
 
 *UI and shell*
 
-- Categories (decided: implement): `components/Sidebar/CategoryList.jsx` renders an empty `div` today. Build the
-  feature across the SQL, the daemon and the UI: a name, a default folder and a list of extensions, a download
-  filed by its extension unless a folder was chosen, and a sidebar list with counts that filters the downloads.
+- Categories (decided: implement). *Done, on `feat/categories`:* the daemon keeps a name, a default folder and a list
+  of extensions for each (`/api/categories`; a first start makes six), a download is filed by the extension of its
+  file name, and the UI has a sidebar list with counts that narrows the downloads, a Categories tab in Settings, and
+  a new-download dialog that offers the folder of the category its file name puts the download in. A category's
+  folder is typed until there is a folder picker.
 - Unused code. *Done, on `feat/shell-ui`:* `electron/tray.js`, three API wrappers that only the tests called
   (`getOne` and `setLimit` in `api/downloads.js`, `getStats` in `api/stats.js`), three shared components (`Button`,
-  `Tooltip`, `ProgressBar`) and a stylesheet that nothing imported are removed. `CategoryList.jsx` stays until the
-  categories are built.
+  `Tooltip`, `ProgressBar`) and a stylesheet that nothing imported are removed. `CategoryList.jsx` stayed until the
+  categories were built, and is their sidebar list now.
 - One shared modal with a focus trap and focus return. *Done, on `feat/shell-ui`:* both dialogs are built on one
   (`Shared/Modal`) that is drawn at the end of `<body>`, shuts the page behind it, wraps the focus and gives it back.
 - Electron 29 is no longer supported upstream, and the packaged app carries it (it is a development dependency, so
@@ -194,8 +196,9 @@ tested and merged on its own.
 1. The core's protocol handling: redirect targets, `Content-Range`, the hardened build checked on the binary, and
    connection reuse. *Done, on `feat/core-protocol`.*
 2. The shell and the UI, in three pull requests. The first is done, on `feat/shell-ui`: no developer tools, an
-   error boundary, stale rows, accessibility, and the Appearance tab with a light theme. Then the categories, and
-   then a folder picker and schedules that survive a daylight-saving change.
+   error boundary, stale rows, accessibility, and the Appearance tab with a light theme. The second is done, on
+   `feat/categories`: the categories, in the daemon and in the sidebar, Settings and the new-download dialog. Then
+   a folder picker and schedules that survive a daylight-saving change.
 3. The daemon: production defaults, Flyway, heartbeats, limits, a check that the IPC constants match the core's.
 4. The extension: every browser, the real hand-off with the API token, the rules of VIDEO_CAPTURE section 11.
 5. Install: build scripts, an installer that keeps the database on upgrade, a `systemd --user` unit, a `.deb`, a
