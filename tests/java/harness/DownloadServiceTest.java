@@ -102,6 +102,7 @@ public class DownloadServiceTest {
         pausing();
         resuming();
         cancelling();
+        pausedAdd();
         asyncErrorsAndCompletion();
         syncStartRejection();
         progressHandling();
@@ -413,6 +414,93 @@ public class DownloadServiceTest {
         }
     }
 
+    static void pausedAdd() throws Exception {
+        T.section("Adding a download paused");
+        Path dir = Files.createTempDirectory("fxpa");
+        try (Env e = new Env(1)) {
+            Download a = e.svc.start(req("a.bin"), true);
+            T.eq(STATUS_PAUSED, a.getStatus(), "a download added paused is answered PAUSED");
+            T.eq(STATUS_PAUSED, e.status(a.getId()), "...and stored so");
+            T.eq(Boolean.FALSE, e.repo.findById(a.getId()).get().getSentToCore(), "...recorded as never sent to the core");
+            T.eq(0, e.core.commands(FakeCore.START, a.getId()).size() + e.core.commands(FakeCore.RESUME, a.getId()).size(), "the core was sent nothing");
+            T.ok(e.core.dl(a.getId()) == null, "the core does not know it");
+            T.eq(0, e.queue.activeCount() + e.queue.queuedCount(), "it takes no slot and waits in no line");
+            T.eq(Kind.CONFLICT, kindOf(() -> e.svc.start(req("a.bin"), true)), "another download cannot take its path, paused or not");
+            T.eq(Kind.CONFLICT, kindOf(() -> e.svc.start(req("a.bin"))), "...started now or not");
+
+            Download claimed = req("claimed.bin");
+            claimed.setSentToCore(true);
+            claimed.setStatus(STATUS_DONE);
+            Download c = e.svc.start(claimed, true);
+            T.eq(STATUS_PAUSED, c.getStatus(), "what a client says of its status is not used");
+            T.eq(Boolean.FALSE, e.repo.findById(c.getId()).get().getSentToCore(), "nor what it says of the core having it");
+
+            Download b = e.start("b.bin");
+            T.within("a download added the usual way still starts at once", 4000, () -> e.statusIs(b.getId(), STATUS_RUNNING));
+            T.eq(Boolean.TRUE, e.repo.findById(b.getId()).get().getSentToCore(), "...and is recorded as sent");
+
+            Download crowded = e.svc.start(req("crowded.bin"), true);
+            T.eq(STATUS_PAUSED, crowded.getStatus(), "added paused while every slot is taken, it is paused and not pending");
+            T.ok(!e.queue.isWaiting(crowded.getId()) && !e.queue.isActive(crowded.getId()), "...and it is not in the queue, in a line or in a slot");
+            T.eq(0, e.queue.queuedCount(), "nothing waits for a slot");
+            T.eq(1, e.queue.activeCount(), "and the one slot is still the running download's");
+
+            e.svc.pause(b.getId());
+            Download r = e.svc.resume(a.getId());
+            T.within("resumed, the paused one starts", 4000, () -> e.statusIs(a.getId(), STATUS_RUNNING));
+            T.eq(1, e.core.commands(FakeCore.START, a.getId()).size(), "the core is told to START it (its RESUME was answered 'no such download')");
+            T.eq(Boolean.TRUE, e.repo.findById(a.getId()).get().getSentToCore(), "from then on it is recorded as sent");
+            T.ok(r != null, "resume answers with the download");
+        }
+
+        /* Queued, and paused while it waited: it never reached the core either. */
+        try (Env e = new Env(1)) {
+            Download first = e.start("first.bin");
+            Download waiting = e.start("waiting.bin");
+            T.eq(STATUS_PENDING, waiting.getStatus(), "the second waits for the slot");
+            e.svc.pause(waiting.getId());
+            T.eq(Boolean.FALSE, e.repo.findById(waiting.getId()).get().getSentToCore(), "paused while waiting: never sent");
+            T.eq(Boolean.TRUE, e.repo.findById(first.getId()).get().getSentToCore(), "the running one was sent");
+        }
+
+        /* With the core away. */
+        try (Env e = new Env(2)) {
+            Download keep = e.start("keep.bin");
+            Download held = e.svc.pause(keep.getId());                      /* the core holds it, paused */
+            Download old = e.repo.insert(row(0, "old.bin", STATUS_PAUSED, 5)); /* a row from before this was recorded: sent or not, unknown */
+            Download odd = row(0, "odd.bin", STATUS_RUNNING, 5);
+            odd.setSentToCore(false);                                       /* what a column added with a default of "no" says of every old row */
+            odd = e.repo.insert(odd);
+            long oddId = odd.getId();
+            Path user = dir.resolve("user.bin");
+            Files.writeString(user, "not ours");
+            Download atUser = req("x"); atUser.setFilePath(user.toString());
+            Download file = e.svc.start(atUser, true);
+            e.core.kill();
+            T.within("daemon notices the core is gone", 3000, () -> !e.svc.isSynced());
+
+            Download added = e.svc.start(req("offline.bin"), true);
+            T.eq(STATUS_PAUSED, added.getStatus(), "a download can be added paused while the core is away");
+            T.eq(Kind.UNAVAILABLE, kindOf(() -> e.svc.start(req("offline2.bin"))), "...but not started: 503");
+            T.eq(STATUS_PAUSED, e.svc.pause(added.getId()).getStatus(), "pausing it again needs no core (it is paused)");
+            T.eq(Kind.UNAVAILABLE, kindOf(() -> e.svc.resume(added.getId())), "resuming it does: 503, and it stays paused");
+            T.eq(STATUS_PAUSED, e.status(added.getId()), "...paused");
+
+            e.svc.cancel(added.getId());
+            T.ok(e.repo.findById(added.getId()).isEmpty(), "it can be removed without the core, which has never heard of it");
+            e.svc.cancel(file.getId());
+            T.ok(e.repo.findById(file.getId()).isEmpty(), "so can another");
+            T.ok(Files.exists(user), "...and a file that happens to be at its path is left alone");
+            T.eq(Kind.UNAVAILABLE, kindOf(() -> e.svc.cancel(held.getId())), "one the core holds (paused there) still needs the core: 503, and the row is kept");
+            T.ok(e.repo.findById(held.getId()).isPresent(), "...it is still there");
+            T.eq(Kind.UNAVAILABLE, kindOf(() -> e.svc.cancel(old.getId())), "so does a row from before it was recorded whether the core had it");
+            T.eq(Kind.UNAVAILABLE, kindOf(() -> e.svc.cancel(oddId)), "so does a running one, whatever its flag says: only a paused one can be a download the core never had");
+            T.ok(e.repo.findById(oddId).isPresent(), "...and it is still there");
+        } finally {
+            try (var s = Files.walk(dir)) { s.sorted(java.util.Comparator.reverseOrder()).forEach(p -> p.toFile().delete()); }
+        }
+    }
+
     static void asyncErrorsAndCompletion() throws Exception {
         T.section("Errors and completion pushed by the core");
         try (Env e = new Env(1)) {
@@ -605,6 +693,8 @@ public class DownloadServiceTest {
         try (Env e = new Env(2, true, env -> env.repo.insert(row(0, "a.bin", STATUS_RUNNING, 5)), core -> core.replyDelay(400), false)) {
             T.ok(!e.svc.isSynced(), "right after connecting the daemon is not yet in step");
             T.eq(Kind.UNAVAILABLE, kindOf(() -> e.svc.start(req("n.bin"))), "so start() answers 503 instead of guessing");
+            T.eq(Kind.UNAVAILABLE, kindOf(() -> e.svc.cancel(1)), "and so does cancel() of one the core is running: it is not sent before the core has been asked what it holds");
+            T.ok(e.repo.findById(1L).isPresent(), "...and the download stays in the list");
             T.within("then reconciliation finishes", 5000, e.svc::isSynced);
             e.core.replyDelay(0);
             T.eq(STATUS_RUNNING, e.svc.start(req("n.bin")).getStatus(), "and start() works");

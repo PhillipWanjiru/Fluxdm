@@ -25,8 +25,12 @@ public class DownloadController {
         return downloadService.findById(id).orElseThrow(() -> DownloadException.notFound(id));
     }
 
+    /** Starts the download, or with ?paused=true only adds it, paused, to be resumed later (by hand or by a schedule). */
     @PostMapping
-    public Download create(@RequestBody Download dl) { return downloadService.start(dl); }
+    public Download create(@RequestBody Download dl,
+                           @RequestParam(name = "paused", defaultValue = "false") boolean paused) {
+        return downloadService.start(dl, paused);
+    }
 
     @PostMapping("/{id}/pause")
     public Download pause(@PathVariable long id) { return downloadService.pause(id); }

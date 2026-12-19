@@ -97,6 +97,7 @@ public class DaemonE2ETest {
         try {
             run("queueing",          DaemonE2ETest::queueing);
             run("pauseAndResume",    DaemonE2ETest::pauseAndResume);
+            run("pausedAdd",         DaemonE2ETest::pausedAdd);
             run("cancelling",        DaemonE2ETest::cancelling);
             run("slowProbe",         DaemonE2ETest::slowProbe);
             run("checksums",         DaemonE2ETest::checksums);
@@ -528,6 +529,36 @@ public class DaemonE2ETest {
             T.ok(sent < size * 13L / 10, "it resumed instead of starting over: the origin sent " + sent + " bytes for a " + size + " byte file");
             T.settles(List.of(STATUS_RUNNING, STATUS_PAUSED, STATUS_PENDING, STATUS_RUNNING, STATUS_DONE), () -> history(d, id),
                       "the UI saw running, paused, pending, running, done — in that order", 3000);
+        }
+    }
+
+    static void pausedAdd() throws Exception {
+        T.section("A download added paused, then started, against the real core");
+        final int size = 2 * MiB;
+        origin.put("/pa1.bin", randomBytes(501, size), 0);
+        origin.put("/pa2.bin", randomBytes(502, size), 0);
+
+        try (Daemon d = Daemon.start(2, false)) {
+            T.ok(d.awaitSynced(), "the daemon is in step with the core");
+            Download a = d.svc.start(dl("pa1.bin"), true);
+            T.eq(STATUS_PAUSED, a.getStatus(), "a download added paused is answered PAUSED");
+            T.ok(coreStatus(d, a.getId()) == null, "the real core has never heard of it");
+            T.ok(!Files.exists(file("pa1.bin")) && !Files.exists(sidecar("pa1.bin")), "nothing is created on disk");
+            T.eq(0, d.queue.activeCount(), "it holds no slot");
+            T.sleep(400);
+            T.eq(STATUS_PAUSED, d.repo.findById(a.getId()).get().getStatus(), "it stays paused");
+            T.eq(0L, origin.bytesSent("/pa1.bin"), "the origin was not asked for anything");
+
+            Download resumed = d.svc.resume(a.getId());
+            T.eq(STATUS_RUNNING, resumed.getStatus(), "resumed, it runs: the real core answered RESUME 'no such download' and the daemon started it");
+            waitAllDone(d, List.of(a), 60_000, "it completes");
+            T.ok(fileIsIntact("pa1.bin"), "the file is byte-for-byte what the origin served");
+
+            Download b = d.svc.start(dl("pa2.bin"), true);
+            d.svc.cancel(b.getId());
+            T.ok(d.repo.findById(b.getId()).isEmpty(), "a download that was added paused is removed");
+            T.ok(coreStatus(d, b.getId()) == null, "...and the core was not troubled with it");
+            T.eq(0L, origin.bytesSent("/pa2.bin"), "...nor the origin");
         }
     }
 

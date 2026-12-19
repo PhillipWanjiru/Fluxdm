@@ -38,6 +38,7 @@ public final class MemDownloads implements DownloadRepository {
         d.setChecksumType(s.getChecksumType());
         d.setErrorMessage(s.getErrorMessage());
         d.setBandwidthLimit(s.getBandwidthLimit());
+        d.setSentToCore(s.getSentToCore());
         return d;
     }
 

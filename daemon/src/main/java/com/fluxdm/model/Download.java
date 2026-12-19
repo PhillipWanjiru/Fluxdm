@@ -20,6 +20,8 @@ public class Download {
     private Integer checksumType = 0; /* 0=none 1=md5 2=sha256 */
     private String  errorMessage;     /* why the download failed (text from fluxdm-core), if it did */
     private Long    bandwidthLimit = 0L;  /* bytes/s for this download, 0 = unlimited */
+    private Boolean sentToCore;       /* false: no START or RESUME has gone to the core, so it holds nothing of this download;
+                                       * null: a row from before this was recorded, which may have been sent */
 
     /* Live speed in bytes/s while the download is running. Not stored: filled in
      * from the latest progress event whenever a download is read through the API. */
@@ -51,6 +53,8 @@ public class Download {
     public void    setErrorMessage(String m){ this.errorMessage = m; }
     public Long    getBandwidthLimit(){ return bandwidthLimit != null ? bandwidthLimit : 0L; }
     public void    setBandwidthLimit(Long b){ this.bandwidthLimit = b; }
+    public Boolean getSentToCore()  { return sentToCore; }
+    public void    setSentToCore(Boolean s){ this.sentToCore = s; }
     public long    getSpeedBps()    { return speedBps; }
     public void    setSpeedBps(long s){ this.speedBps = s; }
 }

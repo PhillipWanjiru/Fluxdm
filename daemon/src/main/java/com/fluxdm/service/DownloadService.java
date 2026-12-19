@@ -187,22 +187,28 @@ public class DownloadService implements IPCEventListener {
     public boolean isSynced() { return synced; }
 
     /** Validates and stores a new download and starts it, or queues it if every slot is taken. */
-    public Download start(Download request) {
+    public Download start(Download request) { return start(request, false); }
+
+    /** As {@link #start(Download)}, or with {@code paused} only stores the download, paused: it is not sent to the
+     *  core until it is resumed (by hand, or by a schedule task). So it can be added while the core is away, takes no
+     *  slot, and can be removed again without the core, which has never heard of it. */
+    public Download start(Download request, boolean paused) {
         Download fresh = validated(request);
 
         Download saved;
-        Outcome  outcome;
+        Outcome  outcome = null;
         synchronized (stateLock) {
-            requireSynced();
+            if (!paused) requireSynced();
             if (repository.existsByFilePathAndStatusIn(fresh.getFilePath(), OPEN_STATES))
                 throw DownloadException.conflict("another download is already using " + fresh.getFilePath());
-            saved   = repository.save(fresh);                       /* assigns the id the core will know it by */
-            outcome = queue.submit(saved.getId(), saved.getPriority(), Mode.START);
+            if (paused) fresh.setStatus(STATUS_PAUSED);
+            saved = repository.save(fresh);                         /* assigns the id the core will know it by */
+            if (!paused) outcome = queue.submit(saved.getId(), saved.getPriority(), Mode.START);
         }
 
         long id = saved.getId();
         if (outcome == Outcome.ADMITTED) awaitQuietly(launch(id, Mode.START));
-        /* else: stays PENDING and starts when a slot frees up — see release paths below */
+        /* else: stays PENDING and starts when a slot frees up — see release paths below; or is paused */
 
         return repository.findById(id).map(this::decorate).orElse(saved);
     }
@@ -292,7 +298,7 @@ public class DownloadService implements IPCEventListener {
         synchronized (stateLock) {
             dl = repository.findById(id).orElse(null);
             if (dl == null) return;
-            needsCore = dl.getStatus() != STATUS_DONE && !queue.isWaiting(id);
+            needsCore = dl.getStatus() != STATUS_DONE && !queue.isWaiting(id) && !neverReachedCore(dl);
             if (needsCore) requireSynced();
         }
 
@@ -350,7 +356,13 @@ public class DownloadService implements IPCEventListener {
         List<Admission> follow = List.of();
         synchronized (stateLock) {
             Download dl = repository.findById(id).orElse(null);
-            if (dl != null && dl.getStatus() == STATUS_PENDING) spec = Spec.of(dl);
+            if (dl != null && dl.getStatus() == STATUS_PENDING) {
+                spec = Spec.of(dl);
+                if (!Boolean.TRUE.equals(dl.getSentToCore())) {      /* from here on the core may hold it: removing it needs the core */
+                    dl.setSentToCore(true);
+                    repository.save(dl);
+                }
+            }
             else follow = queue.release(id);          /* deleted or paused while it waited: pass the slot on */
         }
         if (spec == null) {
@@ -726,6 +738,13 @@ public class DownloadService implements IPCEventListener {
         }
     }
 
+    /** A paused download that no START or RESUME was ever sent to the core for (it was added paused, or queued and then
+     *  paused): the core holds nothing of it, so removing it does not wait for the core. A row from before this was
+     *  recorded (null) may have been sent, and is asked about. */
+    private static boolean neverReachedCore(Download dl) {
+        return dl.getStatus() == STATUS_PAUSED && Boolean.FALSE.equals(dl.getSentToCore());
+    }
+
     private static String describe(AckResult r) {
         String m = r.errorMessage();
         return m != null && !m.isBlank() ? m : "fluxdm-core error " + r.errorCode();
@@ -819,6 +838,7 @@ public class DownloadService implements IPCEventListener {
         d.setChecksumType(type);
         d.setChecksum(checksum);
         d.setBandwidthLimit(limit);
+        d.setSentToCore(false);
         d.setStatus(STATUS_PENDING);
         d.setTotalSize(0L);
         d.setDownloaded(0L);
