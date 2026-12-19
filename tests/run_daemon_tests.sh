@@ -8,6 +8,8 @@
 #                         file, the Host / Origin / token checks, the HTTP filter and the
 #                         STOMP interceptor (driven through stand-in servlet and message objects)
 #   QueueServiceTest      who may run: slots by id, priorities, idempotent release
+#   SchedulerTest         the schedule tasks: when a repeat runs next across clock changes (every JDK
+#                         zone against a plain count), what a request may hold, and what each look does
 #   CategoryServiceTest   the categories: what a name, a folder and an extension may hold,
 #                         the limits, requests at the same moment, what Spring reads, the seeds
 #   CoreIPCClientTest     the wire protocol: replies vs events, ordering, timeouts,
@@ -29,7 +31,7 @@
 # Options:
 #   --no-e2e     skip the suite that needs the real core binary and takes ~40 s
 #   --no-maven   skip the Maven compile
-#   --loop N     run the five fast suites N times (to flush out timing flakiness)
+#   --loop N     run the fast suites (all but the end-to-end one) N times, to flush out timing flakiness
 #
 # The core binary is core/fluxdm-core (built with `make -C core` if missing); set
 # FLUXDM_CORE to test another build.
@@ -56,7 +58,7 @@ while [[ $# -gt 0 ]]; do
         --no-maven) MAVEN=0 ;;
         --loop)     LOOP="${2:-}"; shift
                     [[ "$LOOP" =~ ^[1-9][0-9]*$ ]] || { echo "--loop needs a positive number" >&2; exit 2; } ;;
-        -h|--help)  sed -n '2,33p' "$0"; exit 0 ;;
+        -h|--help)  sed -n '2,35p' "$0"; exit 0 ;;
         *)          echo "unknown option: $1" >&2; exit 2 ;;
     esac
     shift
@@ -115,6 +117,7 @@ for ((i = 1; i <= LOOP; i++)); do
     [[ $LOOP -gt 1 ]] && info "round $i of $LOOP"
     run_suite ApiSecurityTest
     run_suite QueueServiceTest
+    run_suite SchedulerTest
     run_suite CategoryServiceTest
     run_suite CoreIPCClientTest
     run_suite DownloadServiceTest

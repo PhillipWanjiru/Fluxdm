@@ -6,6 +6,7 @@ package harness;
 
 import com.fluxdm.ipc.CoreIPCClient;
 import com.fluxdm.model.Download;
+import com.fluxdm.model.ScheduleDraft;
 import com.fluxdm.model.ScheduleTask;
 import com.fluxdm.service.BandwidthService;
 import com.fluxdm.service.DownloadException;
@@ -787,33 +788,37 @@ public class DownloadServiceTest {
             e.svc.pause(a.getId());
             MemSchedules schedules = new MemSchedules();
             SchedulerService sched = new SchedulerService(schedules, e.svc);
+            long now = System.currentTimeMillis() / 1000;
 
-            ScheduleTask once = new ScheduleTask();
-            once.setDownloadId(a.getId()); once.setTriggerAt(1L); once.setRepeatSecs(0L); once.setEnabled(true);
-            ScheduleTask repeat = new ScheduleTask();
-            repeat.setDownloadId(a.getId()); repeat.setTriggerAt(1L); repeat.setRepeatSecs(3600L); repeat.setEnabled(true);
-            ScheduleTask future = new ScheduleTask();
-            future.setDownloadId(a.getId()); future.setTriggerAt(Long.MAX_VALUE / 2); future.setRepeatSecs(0L); future.setEnabled(true);
-            ScheduleTask gone = new ScheduleTask();
-            gone.setDownloadId(31337L); gone.setTriggerAt(1L); gone.setRepeatSecs(0L); gone.setEnabled(true);
-            schedules.save(once); schedules.save(repeat); schedules.save(future); schedules.save(gone);
+            ScheduleTask once   = sched.create(new ScheduleDraft(a.getId(), now - 60, null, null));
+            ScheduleTask repeat = sched.create(new ScheduleDraft(a.getId(), now - 60, 3600L, null));
+            ScheduleTask future = sched.create(new ScheduleDraft(a.getId(), now + 5 * 86400, null, null));
+            ScheduleTask gone   = schedules.insert(scheduleRow(31337L, now - 60, 0L));            /* a row whose download was removed */
+
+            T.eq(Kind.NOT_FOUND, kindOf(() -> sched.create(new ScheduleDraft(31337L, now + 60, null, null))), "a task cannot be made for a download that is not there");
 
             sched.tick();
             T.eq(STATUS_RUNNING, e.status(a.getId()), "a due task resumes the download");
-            T.eq(false, once.getEnabled(), "a one-shot task is disabled after it fired");
-            T.ok(repeat.getEnabled() && repeat.getTriggerAt() > System.currentTimeMillis() / 1000, "a repeating task is rescheduled");
-            T.ok(future.getEnabled() && future.getTriggerAt() == Long.MAX_VALUE / 2, "a task that is not due is left alone");
-            T.eq(false, gone.getEnabled(), "a task for a download that no longer exists does not break the tick (and is retired)");
+            T.eq(false, schedules.get(once.getId()).getEnabled(), "a one-shot task is disabled after it fired");
+            T.ok(schedules.get(repeat.getId()).getEnabled() && schedules.get(repeat.getId()).getTriggerAt() > now, "a repeating task is rescheduled");
+            T.eq(now - 60 + 3600, schedules.get(repeat.getId()).getTriggerAt(), "...an hour after its first run, not an hour after the look");
+            T.ok(schedules.get(future.getId()).getEnabled() && schedules.get(future.getId()).getTriggerAt() == now + 5 * 86400, "a task that is not due is left alone");
+            T.eq(false, schedules.get(gone.getId()).getEnabled(), "a task for a download that no longer exists does not break the look (and is retired)");
 
             e.svc.pause(a.getId());
             e.core.kill();
             T.within("core down", 3000, () -> !e.svc.isSynced());
-            ScheduleTask retry = new ScheduleTask();
-            retry.setDownloadId(a.getId()); retry.setTriggerAt(1L); retry.setRepeatSecs(0L); retry.setEnabled(true);
-            schedules.save(retry);
+            ScheduleTask retry = sched.create(new ScheduleDraft(a.getId(), now - 5, null, null));
             sched.tick();
-            T.eq(true, retry.getEnabled(), "if the core is unavailable the task is kept and tried again next tick");
+            T.eq(true, schedules.get(retry.getId()).getEnabled(), "if the core is unavailable the task is kept and tried again at the next look");
+            T.eq(now - 5, schedules.get(retry.getId()).getTriggerAt(), "...with the time it had");
         }
+    }
+
+    static ScheduleTask scheduleRow(Long download, Long trigger, Long repeat) {
+        ScheduleTask t = new ScheduleTask();
+        t.setDownloadId(download); t.setTriggerAt(trigger); t.setRepeatSecs(repeat); t.setEnabled(true);
+        return t;
     }
 
     static void bandwidth() throws Exception {
