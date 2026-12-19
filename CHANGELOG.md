@@ -77,6 +77,16 @@ contain incompatible changes; they are listed under **Changed** or **Removed** a
 - **A visible keyboard focus.** `:focus-visible` draws a ring; fields have an edge that reaches 3 : 1; dim text is
   5.3 : 1 or more (it was about 3.5 : 1); animations and transitions end for whoever has asked the system for
   reduced motion.
+- **Categories.** A category is a name, an optional default folder and the file extensions that belong to it; a first
+  start makes six (Video, Audio, Documents, Compressed, Software, General). A download is not stored with one: its
+  file name decides, by the longest extension that fits, so changing the categories also files the downloads there
+  already are. The daemon keeps the list (`GET` and `POST /api/categories`, `PUT` and `DELETE /api/categories/{id}`)
+  and refuses a name that another category has as a person reads it (the case, full-width forms and zero-width
+  characters do not tell two names apart), a folder that is not absolute, an extension that another category has, a
+  second category with no extensions, more than 64 categories or 64 extensions in one, and the deletion of the last
+  category. The sidebar lists the categories with a count each and narrows the downloads to the one chosen; Settings
+  has a Categories tab to add, change and delete them; and the new-download dialog offers the folder of the category
+  the file name is in. `CategoryServiceTest` is a new suite of 268 checks.
 
 ### Changed
 

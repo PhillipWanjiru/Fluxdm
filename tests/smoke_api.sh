@@ -164,6 +164,9 @@ expect_status() {                         # expect_status <description> <status>
 expect_body() {                           # expect_body <description> <text>
     if grep -qF -- "$2" "$WORK/body"; then pass "$1"; else fail "$1: the body lacks \"$2\" (body: $(head -c 200 "$WORK/body"))"; fi
 }
+expect_no_body() {                        # expect_no_body <description> <text>
+    if grep -qF -- "$2" "$WORK/body"; then fail "$1: the body has \"$2\" (body: $(head -c 200 "$WORK/body"))"; else pass "$1"; fi
+}
 expect_header() {                         # expect_header <description> <name> <substring, case-insensitive>
     local v; v="$(header "$2")"
     if [[ "${v,,}" == *"${3,,}"* ]]; then pass "$1"; else fail "$1: header $2 is \"$v\", expected it to contain \"$3\""; fi
@@ -412,6 +415,81 @@ while IFS= read -r line; do
         *)        [[ -n "$line" ]] && echo "     $line" ;;
     esac
 done < "$WORK/ws.out"
+
+# ── Categories ────────────────────────────────────────────────────────────────
+# The rules behind these answers are covered by CategoryServiceTest; what only the real daemon can show is that
+# Spring binds the JSON body and the {id} in the path, maps a refusal to the right status, and lets the UI's
+# page send PUT and DELETE.
+info "Categories (what the sidebar and the Settings tab read and write)"
+JSON_TYPE='Content-Type: application/json'
+req "$BASE/api/categories"
+expect_status "the list needs the token like everything else" 401
+req -H "$AUTH" "$BASE/api/categories"
+expect_status "the right token reads the list" 200
+for name in Video Audio Documents Compressed Software General; do
+    expect_body "...and a first start has made the category $name" "\"name\":\"$name\""
+done
+expect_body "...with a folder and extensions" '"savePath":"~/Videos"'
+expect_body "...and the extensions as a list" '".mp4"'
+
+req -X POST -H "$AUTH" -H "$JSON_TYPE" \
+    --data '{"name":"  Smoke   Test ","savePath":"~/Smoke/","extensions":["*.SmokeTest","smk"]}' "$BASE/api/categories"
+expect_status "a category can be made" 200
+expect_body   "...its name has the spaces collapsed and trimmed" '"name":"Smoke Test"'
+expect_body   "...its folder has lost the trailing slash" '"savePath":"~/Smoke"'
+expect_body   "...an extension written as a pattern and in capitals is stored as .smoketest" '".smoketest"'
+expect_body   "...and one written without its dot gets the dot" '".smk"'
+CAT_ID="$(grep -o '"id":[0-9]*' "$WORK/body" | head -1 | cut -d: -f2)"
+if [[ "$CAT_ID" =~ ^[0-9]+$ ]]; then
+    pass "...and it comes back with an id ($CAT_ID)"
+else
+    fail "...and it comes back with an id — the body is $(head -c 200 "$WORK/body")"
+    CAT_ID=""
+fi
+req -H "$AUTH" "$BASE/api/categories"
+expect_body "the list now has it" '"name":"Smoke Test"'
+
+req -X POST -H "$AUTH" -H "$JSON_TYPE" --data '{"name":"smoke test","extensions":[".other"]}' "$BASE/api/categories"
+expect_status "the same name in other letters is a conflict" 409
+expect_body   "...with an error the UI can show as it is" '"error":"there is already a category named'
+req -X POST -H "$AUTH" -H "$JSON_TYPE" --data '{"name":"Clash","extensions":["MP4"]}' "$BASE/api/categories"
+expect_status "an extension that another category has is a conflict" 409
+expect_body   "...naming the category that has it" 'is already in the category \"Video\"'
+req -X POST -H "$AUTH" -H "$JSON_TYPE" --data '{"name":"   ","extensions":[".blank"]}' "$BASE/api/categories"
+expect_status "a name of only spaces is refused" 400
+expect_body   "...saying a name is needed" '"error":"name is required"'
+req -X POST -H "$AUTH" -H "$JSON_TYPE" --data '{"name":"Nope","savePath":"relative/dir","extensions":[".nope"]}' "$BASE/api/categories"
+expect_status "a folder that is not an absolute path is refused" 400
+req -H "$AUTH" "$BASE/api/categories"
+expect_no_body "...and the refused requests made nothing (no Clash)" '"name":"Clash"'
+expect_no_body "...(no Nope)" '"name":"Nope"'
+expect_no_body "...(no second Smoke Test under another spelling)" '"name":"smoke test"'
+
+if [[ -n "$CAT_ID" ]]; then
+    req -X PUT -H "$AUTH" -H "$JSON_TYPE" \
+        --data '{"name":"Smoke Test","savePath":"/srv/smoke","extensions":[".smoketest"]}' "$BASE/api/categories/$CAT_ID"
+    expect_status "a category can be changed" 200
+    expect_body   "...and the answer has the new folder" '"savePath":"/srv/smoke"'
+    req -H "$AUTH" "$BASE/api/categories"
+    expect_body   "...and so does the list" '"savePath":"/srv/smoke"'
+fi
+req -X PUT -H "$AUTH" -H "$JSON_TYPE" --data '{"name":"Ghost","extensions":[".ghost"]}' "$BASE/api/categories/999999"
+expect_status "changing a category that is not there is a 404" 404
+expect_body   "...saying which one" '"error":"no category with id 999999"'
+req -X DELETE -H "$AUTH" "$BASE/api/categories/999999"
+expect_status "deleting a category that is not there is a 404" 404
+if [[ -n "$CAT_ID" ]]; then
+    req -X DELETE -H "$AUTH" "$BASE/api/categories/$CAT_ID"
+    expect_status "a category can be deleted" 200
+    req -H "$AUTH" "$BASE/api/categories"
+    expect_no_body "...and it is gone from the list" '"name":"Smoke Test"'
+fi
+for method in PUT DELETE; do
+    req -X OPTIONS -H "Origin: $OK_ORIGIN" -H "Access-Control-Request-Method: $method" \
+        -H 'Access-Control-Request-Headers: authorization,content-type' "$BASE/api/categories/1"
+    expect_status "a preflight for $method from the UI's origin is answered without a token" 200 204
+    expect_header "...and allows $method, which the Settings tab needs to change and delete" Access-Control-Allow-Methods "$method"
+done
 
 # ── The log ───────────────────────────────────────────────────────────────────
 info "Daemon log"

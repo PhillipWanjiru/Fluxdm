@@ -7,13 +7,19 @@ import { initialSettings } from "../../store/settingsSlice";
 import { loadSettings, persistSettings } from "../../store/persist";
 import SettingsView from "./SettingsView";
 import { getBandwidthLimit } from "../../api/stats";
+import { getCategories } from "../../api/categories";
+import { categoryFromDaemon } from "../../model/categories";
+import { daemonCategories } from "../../testing/fixtures";
 import { startThemeSync } from "../../store/themeSync";
 
 jest.mock("../../api/stats"); /* the limit on all downloads together is the daemon's; GlobalLimit.test.jsx covers it */
+jest.mock("../../api/categories"); /* so are the categories; CategorySettings.test.jsx covers them */
 
 beforeEach(() => {
   getBandwidthLimit.mockReset();
   getBandwidthLimit.mockResolvedValue(0);
+  getCategories.mockReset();
+  getCategories.mockResolvedValue(daemonCategories().map(categoryFromDaemon));
 });
 afterEach(() => window.localStorage.clear());
 
@@ -28,6 +34,39 @@ function setup() {
   );
   return { store, user };
 }
+
+describe("the tabs", () => {
+  test("are Network, Storage, Categories and Appearance, in that order, and Network is open to begin with", async () => {
+    setup();
+    await screen.findByText("Currently no limit."); /* what the Network tab reads from the daemon has come */
+    const names = ["Network", "Storage", "Categories", "Appearance"];
+    const tabs = screen.getAllByRole("button").filter((button) => names.includes(button.textContent));
+    expect(tabs.map((tab) => tab.textContent)).toEqual(names);
+    expect(tabs.map((tab) => tab.getAttribute("aria-pressed"))).toEqual(["true", "false", "false", "false"]);
+  });
+
+  test("Categories shows the categories, and nothing is read from the daemon until it is opened", async () => {
+    const { user } = setup();
+    expect(getCategories).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole("button", { name: "Categories" }));
+    expect(screen.getByRole("button", { name: "Categories" })).toHaveAttribute("aria-pressed", "true");
+    expect(await screen.findByRole("list", { name: "Categories" })).toBeInTheDocument();
+    expect(getCategories).toHaveBeenCalledTimes(1);
+  });
+
+  test("Categories reads them again each time it is opened", async () => {
+    const { user } = setup();
+    await user.click(screen.getByRole("button", { name: "Categories" }));
+    await screen.findByRole("list", { name: "Categories" });
+    await user.click(screen.getByRole("button", { name: "Storage" }));
+    expect(screen.queryByRole("list", { name: "Categories" })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Categories" }));
+    expect(await screen.findByRole("list", { name: "Categories" })).toBeInTheDocument();
+    expect(getCategories).toHaveBeenCalledTimes(2);
+  });
+});
 
 describe("storage settings", () => {
   test("the default folder can be changed, and is kept for the next start", async () => {

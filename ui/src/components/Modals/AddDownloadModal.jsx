@@ -2,31 +2,44 @@
  * Asks for an address and where to save it. The daemon needs both (POST /api/downloads: url and filePath), and
  * refuses a path that another open download already uses, so what it answers is shown here, not swallowed. The dialog
  * itself is Shared/Modal, which is also what keeps Escape and the close button from ending it while a request is on
- * its way. */
-import React, { useState } from "react";
-import { useDispatch } from "react-redux";
+ * its way.
+ *
+ * The folder is offered, not fixed. Until the user types in that field it is the folder of the category the file name
+ * puts the download in (model/categories.folderFor), or the default folder from the settings when there is none, so it
+ * changes as the name does and says whose it is. What the user types is theirs from then on, even if it is nothing. */
+import React, { useMemo, useState } from "react";
+import { useDispatch, useSelector } from "react-redux";
 import { start } from "../../api/downloads";
 import { useSettings } from "../../hooks/useSettings";
+import { selectCategories } from "../../store/categoriesSlice";
 import { upserted } from "../../store/downloadsSlice";
 import Modal from "../Shared/Modal";
 import ToggleGroup from "../Shared/ToggleGroup";
 import { fieldEdge } from "../Shared/fieldEdge";
+import { categoryFinder, folderFor } from "../../model/categories";
 import { SEGMENT_CHOICES, fileNameFromUrl, joinPath, validateDownload } from "../../model/destination";
 
 const label = {fontSize:10,color:"var(--text-dim)",letterSpacing:1,display:"block",marginBottom:6};
 const field = (bad) => ({width:"100%",background:"var(--bg-base)",border:fieldEdge(bad),borderRadius:6,padding:"10px 12px",color:"var(--text-strong)",fontSize:12,fontFamily:"inherit",boxSizing:"border-box"});
+const noteStyle = {fontSize:9,color:"var(--text-dim)",marginBottom:6,minWidth:0,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"};
 
 export default function AddDownloadModal({ onClose }) {
   const dispatch = useDispatch();
   const { settings } = useSettings();
+  const categories = useSelector(selectCategories);   /* null until the daemon has been asked: then nothing is offered */
   const [url,setUrl]             = useState("");
   const [fileName,setFileName]   = useState("");
   const [nameEdited,setEdited]   = useState(false);
-  const [directory,setDirectory] = useState(settings.downloadDir);
+  const [typedFolder,setTyped]   = useState(null);    /* null until the user types in the folder field */
   const [segs,setSegs]           = useState(settings.defaultSegments);
   const [tried,setTried]         = useState(false);
   const [busy,setBusy]           = useState(false);
   const [refusal,setRefusal]     = useState("");
+
+  const find      = useMemo(() => categoryFinder(categories || []), [categories]);
+  const offered   = folderFor(find, fileName.trim(), settings.downloadDir);
+  const directory = typedFolder ?? offered.folder;
+  const whose     = typedFolder === null && offered.category ? `Folder of the category “${offered.category.name}”` : "";
 
   const changeUrl = (value) => {
     setUrl(value); setRefusal("");
@@ -63,8 +76,12 @@ export default function AddDownloadModal({ onClose }) {
         <input id="add-url" value={url} onChange={e=>changeUrl(e.target.value)} placeholder="https://" autoFocus spellCheck={false}
           aria-invalid={shown?.field==="url"} style={{...field(shown?.field==="url"),marginBottom:14}}/>
 
-        <label htmlFor="add-dir" style={label}>SAVE TO FOLDER</label>
-        <input id="add-dir" value={directory} onChange={e=>setDirectory(e.target.value)} spellCheck={false}
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"baseline",gap:12}}>
+          <label htmlFor="add-dir" style={{...label,flex:"none"}}>SAVE TO FOLDER</label>
+          {whose&&<span id="add-dir-note" title={whose} style={noteStyle}>{whose}</span>}
+        </div>
+        <input id="add-dir" value={directory} onChange={e=>setTyped(e.target.value)} spellCheck={false}
+          aria-describedby={whose?"add-dir-note":undefined}
           aria-invalid={shown?.field==="directory"} style={{...field(shown?.field==="directory"),marginBottom:14}}/>
 
         <label htmlFor="add-name" style={label}>FILE NAME</label>

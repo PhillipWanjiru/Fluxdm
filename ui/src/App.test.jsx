@@ -7,13 +7,16 @@ import { makeStore } from "./store";
 import { limitKnown } from "./store/bandwidthSlice";
 import { linkChanged } from "./store/connectionSlice";
 import { received } from "./store/downloadsSlice";
+import { categoryFromDaemon } from "./model/categories";
 import { Link } from "./model/connection";
 import { fromDaemon } from "./model/downloads";
-import { daemonDownload, daemonList } from "./testing/fixtures";
+import { daemonCategories, daemonDownload, daemonList } from "./testing/fixtures";
+import { getCategories } from "./api/categories";
 import { getTasks } from "./api/scheduler";
 import { getBandwidthLimit } from "./api/stats";
 
 jest.mock("./hooks/useLiveSync"); /* the feed itself is tested on its own; here the store is driven by hand */
+jest.mock("./api/categories");
 jest.mock("./api/scheduler");
 jest.mock("./api/stats");
 
@@ -37,6 +40,8 @@ const current = () => within(screen.getByRole("navigation", { name: "Main" })).g
 const addUrl = (options) => screen.queryByRole("button", { name: "+ ADD URL", ...options });
 
 beforeEach(() => {
+  getCategories.mockReset();
+  getCategories.mockResolvedValue(daemonCategories().map(categoryFromDaemon));
   getTasks.mockReset();
   getTasks.mockResolvedValue([]);
   getBandwidthLimit.mockReset();
@@ -191,5 +196,70 @@ describe("when the daemon is lost", () => {
     expect(screen.getByText("↓ 1.0 MB/s", { selector: "span" })).toBeInTheDocument();
     expect(screen.getByText("↓ 1.0 MB/s", { selector: "div" })).toBeInTheDocument();
     expect(meter()).toHaveAttribute("aria-valuetext", "1.0 MB/s of 4.0 MB/s");
+  });
+});
+
+describe("the categories", () => {
+  const sidebar = () => screen.queryByRole("region", { name: "CATEGORIES" });
+  const category = (name) => within(sidebar()).getByRole("button", { name: new RegExp(`^${name}\\s*\\d+$`) });
+
+  test("are read from the daemon once there is a link, and listed in the sidebar", async () => {
+    const { dispatch } = await setup();
+    expect(getCategories).not.toHaveBeenCalled(); /* no link yet */
+    expect(sidebar()).not.toBeInTheDocument();
+
+    dispatch(linkChanged(Link.LIVE));
+    await flush();
+    expect(getCategories).toHaveBeenCalledTimes(1);
+    expect(sidebar()).toBeInTheDocument();
+    expect(category("All downloads")).toHaveAttribute("aria-pressed", "true");
+  });
+
+  test("choosing one narrows the download list to it", async () => {
+    const { user, dispatch } = await setup();
+    dispatch(linkChanged(Link.LIVE));
+    dispatch(received(daemonList().map(fromDaemon)));
+    await flush();
+    expect(screen.getByText("a.iso")).toBeInTheDocument();
+
+    await user.click(category("Compressed"));
+    expect(screen.getByText("b.zip")).toBeInTheDocument();
+    expect(screen.queryByText("a.iso")).not.toBeInTheDocument();
+    expect(screen.getByText(/^Showing the downloads in/)).toHaveTextContent("Compressed");
+  });
+
+  test("choosing one while another view is on show brings the download list on show", async () => {
+    const { user, dispatch } = await setup();
+    dispatch(linkChanged(Link.LIVE));
+    await flush();
+    await go(user, "Settings");
+    expect(screen.getByRole("heading", { name: "SETTINGS" })).toBeVisible();
+
+    await user.click(category("Video"));
+    expect(current()).toHaveTextContent("Downloads");
+    expect(addUrl()).toBeVisible();
+    expect(screen.queryByRole("heading", { name: "SETTINGS" })).not.toBeInTheDocument();
+  });
+
+  test("the choice stays while another view is on show", async () => {
+    const { user, dispatch } = await setup();
+    dispatch(linkChanged(Link.LIVE));
+    dispatch(received(daemonList().map(fromDaemon)));
+    await flush();
+    await user.click(category("Compressed"));
+
+    await go(user, "Scheduler");
+    await go(user, "Downloads");
+    expect(screen.getByText(/^Showing the downloads in/)).toHaveTextContent("Compressed");
+    expect(category("Compressed")).toHaveAttribute("aria-pressed", "true");
+  });
+
+  test("a read that fails is said in the sidebar, and the app goes on without them", async () => {
+    getCategories.mockRejectedValue(new Error("Cannot reach the daemon."));
+    const { dispatch } = await setup();
+    dispatch(linkChanged(Link.LIVE));
+    await flush();
+    expect(screen.getByText("The categories could not be read.")).toBeInTheDocument();
+    expect(addUrl()).toBeVisible();
   });
 });

@@ -334,6 +334,7 @@ UTF-8 character boundaries when they exceed the fixed 124-byte field.
 | `IPCBridgeService` | Finds, adopts or spawns the core, supervises it, shuts it down. |
 | `SchedulerService` | Resumes a download at a `triggerAt` time, optionally repeating. |
 | `BandwidthService` | The daemon-wide speed limit. |
+| `CategoryService` | The categories: a name, a default folder and the extensions that put a file in one. It keeps the list and says what a category may hold (4.6); it does not sort downloads. |
 
 ### 3.2 Starting a download
 
@@ -407,7 +408,8 @@ allows a single writer and one pooled connection serialises access instead of fa
 "database is locked". `db/schema.sql` is the reference copy of the schema; the live one is generated
 from the entities. Download status values: `0` pending, `1` running, `2` paused, `3` done, `4` error.
 Per-segment progress is deliberately not persisted: the core tracks it, and aggregate progress is all
-the protocol reports today.
+the protocol reports today. The categories are a table of their own; a download is not stored with one, because
+its file name decides (4.6).
 
 ### 3.5 Core supervision
 
@@ -444,10 +446,10 @@ flowchart LR
 
 | Folder | Holds |
 |---|---|
-| `src/api/` | One module per daemon resource (`downloads`, `scheduler`, `stats` for health, `live` for the STOMP feed). `client.js` adds the token (read once, and again after a `401`); `errors.js` turns every failure into an `ApiError` with a `kind` and a message that is fit to show. |
-| `src/model/` | Pure functions, tested without React: the daemon's JSON and statuses (0 to 4) to the states the UI shows, validation of a destination, a URL and a schedule, formatting, the decision tree behind the connection banner and the sidebar indicator, and the choices of look and what each comes to. |
-| `src/store/` | Redux Toolkit slices (downloads, settings, bandwidth, connection), `liveSync.js`, and `themeSync.js`, which keeps the page's look in step with the setting. |
-| `src/hooks/` | `useLiveSync`, `useBandwidthSync`, `useSettings`, `useSpeedHistory`. |
+| `src/api/` | One module per daemon resource (`downloads`, `scheduler`, `categories`, `stats` for health, `live` for the STOMP feed). `client.js` adds the token (read once, and again after a `401`); `errors.js` turns every failure into an `ApiError` with a `kind` and a message that is fit to show. |
+| `src/model/` | Pure functions, tested without React: the daemon's JSON and statuses (0 to 4) to the states the UI shows, validation of a destination, a URL, a schedule and a category, which category a file name is in, formatting, the decision tree behind the connection banner and the sidebar indicator, and the choices of look and what each comes to. |
+| `src/store/` | Redux Toolkit slices (downloads, settings, bandwidth, connection, categories), `liveSync.js`, and `themeSync.js`, which keeps the page's look in step with the setting. |
+| `src/hooks/` | `useLiveSync`, `useBandwidthSync`, `useCategorySync`, `useSettings`, `useSpeedHistory`. |
 | `src/components/` | The three views (Downloads, Scheduler, Settings), the sidebar and the dialogs, and `Shared/`: the modal both dialogs stand on, the error boundary, the toggle group and the table of tones. |
 | `src/styles/` | `tokens.css`, which names every colour once for each look, and `global.css` (the focus ring, the placeholder colour, reduced motion). |
 | `public/` | `index.html`, and `theme-init.js`, which puts the saved look on the page before it is drawn (4.5). |
@@ -534,6 +536,25 @@ rendering (event handlers, promises nobody awaits) are not caught by React, and 
 `model/connection.js`): running and queued rows say "no live data" in place of a speed, are drawn dashed and muted
 and show no time left, and the speed in the sidebar and in the graph reads zero. Everything returns with the link;
 the downloads in the store are never touched.
+
+### 4.6 Categories
+
+The daemon keeps the list (`GET /api/categories`) and the rules for what a category may hold.
+`hooks/useCategorySync.js` reads the list when the link to the daemon goes live, and the Categories tab reads it again
+each time it is opened, so a restart of the daemon, or a change made by another client, is picked up then and not
+before. A download is not stored with a category: `model/categories.js` decides from its file name, so changing the
+categories also files the downloads there already are, and nothing is migrated. The longest extension that ends the
+name wins (`a.tar.gz` is `.tar.gz`'s, not `.gz`'s), the case of the letters and the way an accent was typed do not
+matter, a name that is only an extension (`.mp4`) is a hidden file and has none, and a file that fits no extension
+goes to the category that has none, if there is one.
+
+The sidebar lists the categories with a count each and narrows the downloads to the one chosen; the choice cannot
+outlive its category. Settings has a Categories tab to add, change and delete them. Its checks are the daemon's,
+written again in `model/categoryEdit.js` so that a mistake is shown beside the field: they may be looser than the
+daemon's and must not be stricter, and what the daemon answers (a 400 or a 409) is shown as it is. A save or a delete
+that the daemon refuses reads the list again, so the screen shows what the daemon has. The new-download dialog offers
+the folder of the category the file name is in, and says whose it is, until the user types a folder of their own; a
+category with no folder offers the default folder from Settings.
 
 ## 5. Failure handling
 

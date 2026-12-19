@@ -1,22 +1,27 @@
 /* FluxDM — Downloads/DownloadList.jsx */
 import React, { useState } from "react";
-import { useSelector } from "react-redux";
+import { useDispatch, useSelector } from "react-redux";
 import DownloadItem from "./DownloadItem";
 import StatCard from "../Shared/StatCard";
 import SpeedGraph from "../Shared/SpeedGraph";
 import { useSpeedHistory } from "../../hooks/useSpeedHistory";
 import { formatSpeed } from "../../model/format";
 import AddDownloadModal from "../Modals/AddDownloadModal";
+import { categoryChosen, selectChosenCategory } from "../../store/categoriesSlice";
 import { selectStale } from "../../store/connectionSlice";
-import { selectCounts, selectTab, selectTotalSpeed } from "../../store/downloadsSlice";
+import { selectCounts, selectTotalSpeed } from "../../store/downloadsSlice";
+import { selectShownCounts, selectShownTab } from "../../store/selectors";
 
 const TABS = ["active","queued","complete","failed"];
 
 export default function DownloadList() {
   const [tab, setTab]         = useState("active");
   const [showAdd, setShowAdd] = useState(false);
-  const counts                = useSelector(selectCounts);
-  const filtered              = useSelector(s => selectTab(s, tab));
+  const dispatch              = useDispatch();
+  const counts                = useSelector(selectCounts);          /* the cards: all downloads */
+  const shown                 = useSelector(selectShownCounts);     /* the tabs: those of the chosen category */
+  const chosen                = useSelector(selectChosenCategory);
+  const filtered              = useSelector(s => selectShownTab(s, tab));
   const speed                 = useSelector(selectTotalSpeed);
   const stale                 = useSelector(selectStale);
   const speedHistory          = useSpeedHistory();
@@ -24,13 +29,22 @@ export default function DownloadList() {
   return (
     <div style={{display:"flex",flexDirection:"column",height:"100%"}}>
       {showAdd&&<AddDownloadModal onClose={()=>setShowAdd(false)}/>}
+      {chosen&&(
+        <div style={{padding:"8px 20px",display:"flex",alignItems:"center",gap:10,borderBottom:"1px solid var(--border)",fontSize:11,color:"var(--text-dim)"}}>
+          <span style={{minWidth:0,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>
+            Showing the downloads in <strong style={{color:"var(--text-strong)"}}>{chosen.name}</strong>
+          </span>
+          <button type="button" onClick={()=>dispatch(categoryChosen(null))} aria-label="Show all downloads" title="Show all downloads"
+            style={{background:"none",border:"1px solid var(--border-control)",borderRadius:4,color:"var(--text-dim)",cursor:"pointer",fontFamily:"inherit",fontSize:11,lineHeight:1,padding:"3px 6px"}}>✕</button>
+        </div>
+      )}
       <div style={{padding:"0 20px",height:52,display:"flex",alignItems:"center",justifyContent:"space-between",borderBottom:"1px solid var(--border)"}}>
         <div role="group" aria-label="Show downloads that are" style={{display:"flex",gap:20}}>
           {TABS.map(t=>(
             <button key={t} type="button" onClick={()=>setTab(t)} aria-pressed={tab===t} style={{background:"none",border:"none",
               color:tab===t?"var(--text-strong)":"var(--text-dim)",fontSize:11,cursor:"pointer",fontFamily:"inherit",
               letterSpacing:1,padding:"0 0 14px",borderBottom:`2px solid ${tab===t?"var(--green)":"transparent"}`,textTransform:"uppercase"}}>
-              {t}<span style={{marginLeft:6,color:t==="failed"&&counts.failed>0?"var(--red)":"var(--text-dim)"}}>{counts[t]}</span>
+              {t}<span style={{marginLeft:6,color:t==="failed"&&shown.failed>0?"var(--red)":"var(--text-dim)"}}>{shown[t]}</span>
             </button>
           ))}
         </div>

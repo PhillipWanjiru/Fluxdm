@@ -44,6 +44,19 @@ export const TABS = Object.freeze({
   failed: [State.FAILED],
 });
 
+/* How many downloads each tab shows, how many are actually running (the active tab also holds the paused ones), and
+ * the total. */
+export function tabCounts(downloads) {
+  const counts = { total: downloads.length, downloading: downloads.filter((d) => d.state === State.DOWNLOADING).length };
+  for (const [tab, states] of Object.entries(TABS)) {
+    counts[tab] = downloads.filter((d) => states.includes(d.state)).length;
+  }
+  return counts;
+}
+
+/* The downloads one tab shows. */
+export const inTab = (downloads, tab) => downloads.filter((d) => (TABS[tab] || []).includes(d.state));
+
 /* ── Reading the daemon's JSON ────────────────────────────────────────────────────────────────────────────── */
 
 const count = (v) => {

@@ -2,8 +2,9 @@
 import React, { useState } from "react";
 import NetworkSettings    from "./NetworkSettings";
 import StorageSettings    from "./StorageSettings";
+import CategorySettings   from "./CategorySettings";
 import AppearanceSettings from "./AppearanceSettings";
-const TABS = [["network","Network"],["storage","Storage"],["appearance","Appearance"]];
+const TABS = [["network","Network"],["storage","Storage"],["categories","Categories"],["appearance","Appearance"]];
 export default function SettingsView() {
   const [tab,setTab] = useState("network");
   return (
@@ -16,6 +17,7 @@ export default function SettingsView() {
       </div>
       {tab==="network"    &&<NetworkSettings/>}
       {tab==="storage"    &&<StorageSettings/>}
+      {tab==="categories" &&<CategorySettings/>}
       {tab==="appearance" &&<AppearanceSettings/>}
     </div>
   );

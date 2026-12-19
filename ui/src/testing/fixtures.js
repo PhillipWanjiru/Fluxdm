@@ -29,3 +29,18 @@ export const daemonList = () => [
     errorMessage: "connection reset by peer",
   }),
 ];
+
+/* One category as GET /api/categories returns it (api/CategoryController). */
+export const daemonCategory = (over = {}) => ({ id: 1, name: "Video", savePath: "~/Videos", extensions: [".mp4", ".mkv"], ...over });
+
+/* The six that a first start makes (service/CategoryService.DEFAULTS), with fewer extensions each. Of the downloads
+ * in daemonList, a.iso is Software's, b.zip Compressed's, c.mp4 Video's, d.pdf Documents' and e.bin General's, which
+ * takes what fits no other; Audio has none. */
+export const daemonCategories = () => [
+  daemonCategory({ id: 1, name: "Video", savePath: "~/Videos", extensions: [".mp4", ".mkv", ".webm"] }),
+  daemonCategory({ id: 2, name: "Audio", savePath: "~/Music", extensions: [".mp3", ".flac"] }),
+  daemonCategory({ id: 3, name: "Documents", savePath: "~/Documents", extensions: [".pdf", ".txt"] }),
+  daemonCategory({ id: 4, name: "Compressed", savePath: null, extensions: [".zip", ".gz", ".tar.gz"] }),
+  daemonCategory({ id: 5, name: "Software", savePath: null, extensions: [".iso", ".deb"] }),
+  daemonCategory({ id: 6, name: "General", savePath: null, extensions: [] }),
+];

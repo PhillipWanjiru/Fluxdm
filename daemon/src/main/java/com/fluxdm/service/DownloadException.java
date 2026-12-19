@@ -25,6 +25,8 @@ public class DownloadException extends RuntimeException {
     public static DownloadException badRequest(String message) { return new DownloadException(Kind.BAD_REQUEST, message); }
     /** No such download (404). */
     public static DownloadException notFound(long id)          { return new DownloadException(Kind.NOT_FOUND, "no download with id " + id); }
+    /** No such thing (404); the message says what. */
+    public static DownloadException notFound(String message)   { return new DownloadException(Kind.NOT_FOUND, message); }
     /** The download is in a state that does not allow this (409). */
     public static DownloadException conflict(String message)   { return new DownloadException(Kind.CONFLICT, message); }
     /** fluxdm-core cannot be reached or did not answer (503). */

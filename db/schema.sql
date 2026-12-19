@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS categories (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     name         TEXT    NOT NULL UNIQUE,
     save_path    TEXT,
-    extensions   TEXT    -- comma-separated: .mp4,.mkv
+    extensions   TEXT    -- comma-separated, in one form (lower case, with the dot): .mp4,.mkv; NULL for none
 );
 
 CREATE TABLE IF NOT EXISTS settings (
