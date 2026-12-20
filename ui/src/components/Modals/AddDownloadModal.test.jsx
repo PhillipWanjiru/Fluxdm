@@ -49,6 +49,9 @@ const startButton = () => screen.getByRole("button", { name: /start download/i }
 beforeEach(() => {
   start.mockReset();
 });
+afterEach(() => {
+  delete window.fluxdm; /* the desktop shell's dialog, where a test gives the page one */
+});
 
 describe("the new-download dialog", () => {
   test("offers the default folder and segment count from the settings", () => {
@@ -400,5 +403,105 @@ describe("the folder it offers", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("another download is already using /home/u/Videos/film.mp4");
     expect(dir()).toHaveValue("~/Videos");
     expect(whose()).toBeInTheDocument();
+  });
+});
+
+describe("choosing the folder in the system's dialog", () => {
+  const FILM = "https://example.com/pub/film.mp4";
+  const withDialog = (answer) => {
+    const pick = jest.fn(() => Promise.resolve(answer));
+    window.fluxdm = { pickFolder: pick };
+    return pick;
+  };
+  const browse = () => screen.getByRole("button", { name: "Browse for the folder to save to" });
+
+  test("is not offered in a plain browser, where the folder is typed", () => {
+    setup();
+    expect(screen.queryByRole("button", { name: /browse/i })).not.toBeInTheDocument();
+  });
+
+  test("opens at the folder that is offered, and the folder that was chosen is the one the download goes to", async () => {
+    const pick = withDialog("/home/u/Movies");
+    start.mockResolvedValue(fromDaemon(daemonDownload({ id: 20 })));
+    const { user } = setup({}, { categories: daemonCategories() });
+    await user.type(url(), FILM);
+    expect(dir()).toHaveValue("~/Videos");
+
+    await user.click(browse());
+    expect(pick).toHaveBeenCalledWith("~/Videos");
+    expect(dir()).toHaveValue("/home/u/Movies");
+    expect(screen.getByText("→ /home/u/Movies/film.mp4")).toBeInTheDocument();
+
+    await user.click(startButton());
+    expect(start).toHaveBeenCalledWith({ url: FILM, filePath: "/home/u/Movies/film.mp4", segments: 8 });
+  });
+
+  test("makes the folder the user's own, as typing in it does: the file name no longer changes it", async () => {
+    withDialog("/home/u/Movies");
+    const { user } = setup({}, { categories: daemonCategories() });
+    await user.type(url(), FILM);
+    expect(whose()).toBeInTheDocument();
+    await user.click(browse());
+    expect(whose()).not.toBeInTheDocument();
+    expect(dir()).not.toHaveAttribute("aria-describedby");
+
+    await rename(user, "song.mp3");
+    expect(dir()).toHaveValue("/home/u/Movies"); /* not ~/Music */
+  });
+
+  test("leaves the offered folder, and whose it is, when the dialog is given up", async () => {
+    withDialog("");
+    const { user } = setup({}, { categories: daemonCategories() });
+    await user.type(url(), FILM);
+    await user.click(browse());
+    expect(dir()).toHaveValue("~/Videos");
+    expect(whose()).toHaveTextContent("Folder of the category “Video”");
+    await rename(user, "song.mp3");
+    expect(dir()).toHaveValue("~/Music"); /* still following the name: nothing was chosen */
+  });
+
+  test("opens at the folder the user typed, spaces and all, and takes the home folder's place when it is empty", async () => {
+    const pick = withDialog("");
+    const { user } = setup();
+    await user.clear(dir());
+    await user.type(dir(), " /srv/data ");
+    await user.click(browse());
+    expect(pick).toHaveBeenLastCalledWith("/srv/data");
+
+    await user.clear(dir());
+    await user.click(browse());
+    expect(pick).toHaveBeenLastCalledWith(undefined);
+  });
+
+  test("a folder that is chosen is checked like one that is typed", async () => {
+    withDialog("/home/u/New\nline");
+    const { user } = setup();
+    await user.type(url(), FILM);
+    await user.click(browse());
+    await user.click(startButton());
+    expect(screen.getByRole("alert")).toHaveTextContent("The folder cannot contain control characters.");
+    expect(dir()).toHaveAttribute("aria-invalid", "true");
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  test("cannot be opened while the daemon is answering", async () => {
+    const pick = withDialog("/x");
+    start.mockReturnValue(new Promise(() => {}));
+    const { user } = setup();
+    await user.type(url(), FILM);
+    await user.click(startButton());
+    expect(browse()).toBeDisabled();
+    await user.click(browse());
+    expect(pick).not.toHaveBeenCalled();
+  });
+
+  test("keeps the focus trapped in the dialog, with the button between the folder and the file name", async () => {
+    withDialog("");
+    const { user } = setup();
+    dir().focus();
+    await user.tab();
+    expect(browse()).toHaveFocus();
+    await user.tab();
+    expect(name()).toHaveFocus();
   });
 });

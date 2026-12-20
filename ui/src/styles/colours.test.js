@@ -274,14 +274,14 @@ describe("the sources", () => {
     const FIELD = /<(?:input|select|textarea)\b/;
     const withFields = shipped(".jsx").filter(({ text }) => FIELD.test(text));
 
-    test("is found: the fields of the dialogs, the settings and the scheduler", () => {
+    test("is found: the fields of the dialogs, the settings and the scheduler, and the field every folder is typed in", () => {
       expect(withFields.map(({ file }) => file)).toEqual(
         expect.arrayContaining([
           "components/Modals/AddDownloadModal.jsx",
           "components/Scheduler/CalendarPicker.jsx",
           "components/Scheduler/ScheduleForm.jsx",
           "components/Settings/GlobalLimit.jsx",
-          "components/Settings/StorageSettings.jsx",
+          "components/Shared/FolderField.jsx",
         ])
       );
     });

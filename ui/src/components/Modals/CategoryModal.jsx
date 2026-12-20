@@ -7,6 +7,7 @@
 import React, { useState } from "react";
 import { useDispatch } from "react-redux";
 import { addCategory, changeCategory } from "../../store/categoryActions";
+import FolderField from "../Shared/FolderField";
 import Modal from "../Shared/Modal";
 import { fieldEdge } from "../Shared/fieldEdge";
 import { draftFromCategory, validateCategory } from "../../model/categoryEdit";
@@ -25,7 +26,8 @@ export default function CategoryModal({ category = null, onClose }) {
   const [busy,setBusy]       = useState(false);
   const [refusal,setRefusal] = useState("");
 
-  const change = (name) => (e) => { setForm({ ...form, [name]: e.target.value }); setRefusal(""); };
+  const set    = (name) => (value) => { setForm((now) => ({ ...now, [name]: value })); setRefusal(""); };
+  const change = (name) => (e) => set(name)(e.target.value);
 
   const problem = validateCategory(form);
   const shown   = tried ? problem : null;
@@ -58,8 +60,8 @@ export default function CategoryModal({ category = null, onClose }) {
           aria-invalid={bad("name")} style={{...field(bad("name")),marginBottom:14}}/>
 
         <label htmlFor="category-folder" style={label}>DEFAULT FOLDER</label>
-        <input id="category-folder" value={form.folder} onChange={change("folder")} spellCheck={false} placeholder="~/Videos"
-          aria-invalid={bad("folder")} aria-describedby="category-folder-hint" style={field(bad("folder"))}/>
+        <FolderField id="category-folder" value={form.folder} onChange={set("folder")} what="the default folder" busy={busy}
+          placeholder="~/Videos" invalid={bad("folder")} describedBy="category-folder-hint"/>
         <div id="category-folder-hint" style={hint}>
           Optional. New downloads in this category are offered this folder; without one they are offered the default folder from Settings.
         </div>

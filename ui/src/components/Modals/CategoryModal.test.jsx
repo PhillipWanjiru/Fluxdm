@@ -43,6 +43,9 @@ beforeEach(() => {
   [createCategory, updateCategory, getCategories].forEach((mock) => mock.mockReset());
   getCategories.mockResolvedValue(daemonCategories().map(categoryFromDaemon)); /* what a refusal reads again */
 });
+afterEach(() => {
+  delete window.fluxdm; /* the desktop shell's dialog, where a test gives the page one */
+});
 
 describe("the new-category dialog", () => {
   test("is a modal dialog with a name, and starts with nothing in the fields and the focus in the name", () => {
@@ -335,5 +338,67 @@ describe("the edit-category dialog", () => {
     await user.click(saveButton());
     expect(screen.getByRole("alert")).toHaveTextContent("Enter a name for the category.");
     expect(updateCategory).not.toHaveBeenCalled();
+  });
+});
+
+describe("choosing the default folder in the system's dialog", () => {
+  const withDialog = (answer) => {
+    const pick = jest.fn(() => Promise.resolve(answer));
+    window.fluxdm = { pickFolder: pick };
+    return pick;
+  };
+  const browse = () => screen.getByRole("button", { name: "Browse for the default folder" });
+
+  test("is not offered in a plain browser", () => {
+    setup();
+    expect(screen.queryByRole("button", { name: /browse/i })).not.toBeInTheDocument();
+  });
+
+  test("puts the folder that was chosen in the field, and it is what the category is saved with", async () => {
+    const pick = withDialog("/srv/fonts");
+    createCategory.mockResolvedValue({ ...fonts, folder: "/srv/fonts" });
+    const { user } = setup();
+    await user.type(nameField(), "Fonts");
+    await user.click(browse());
+    expect(pick).toHaveBeenCalledWith(undefined); /* nothing typed yet: the dialog opens in the home folder */
+    expect(folderField()).toHaveValue("/srv/fonts");
+
+    await user.click(addButton());
+    expect(createCategory).toHaveBeenCalledWith({ name: "Fonts", folder: "/srv/fonts", extensions: "" });
+  });
+
+  test("opens at the folder the category has, and leaves it when the dialog is given up", async () => {
+    const pick = withDialog("");
+    const { user } = setup(video());
+    await user.click(browse());
+    expect(pick).toHaveBeenCalledWith("~/Videos");
+    expect(folderField()).toHaveValue("~/Videos");
+  });
+
+  test("keeps what was typed in the other fields, and takes the refusal of an earlier try away", async () => {
+    withDialog("/srv/fonts");
+    createCategory.mockRejectedValueOnce(new ApiError("there is already a category named “Fonts”", { kind: "conflict", status: 409 }));
+    const { user } = setup();
+    await user.type(nameField(), "Fonts");
+    await user.type(extensionsField(), ".ttf");
+    await user.click(addButton());
+    expect(await screen.findByRole("alert")).toHaveTextContent("there is already a category named");
+
+    await user.click(browse());
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(nameField()).toHaveValue("Fonts");
+    expect(extensionsField()).toHaveValue(".ttf");
+    expect(folderField()).toHaveValue("/srv/fonts");
+  });
+
+  test("cannot be opened while the category is being saved", async () => {
+    const pick = withDialog("/x");
+    createCategory.mockReturnValue(new Promise(() => {}));
+    const { user } = setup();
+    await user.type(nameField(), "Fonts");
+    await user.click(addButton());
+    expect(browse()).toBeDisabled();
+    await user.click(browse());
+    expect(pick).not.toHaveBeenCalled();
   });
 });

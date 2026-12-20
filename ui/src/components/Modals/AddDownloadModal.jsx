@@ -6,13 +6,15 @@
  *
  * The folder is offered, not fixed. Until the user types in that field it is the folder of the category the file name
  * puts the download in (model/categories.folderFor), or the default folder from the settings when there is none, so it
- * changes as the name does and says whose it is. What the user types is theirs from then on, even if it is nothing. */
+ * changes as the name does and says whose it is. What the user types, or chooses with the Browse button
+ * (Shared/FolderField, in the desktop app), is theirs from then on, even if it is nothing. */
 import React, { useMemo, useState } from "react";
 import { useDispatch, useSelector } from "react-redux";
 import { start } from "../../api/downloads";
 import { useSettings } from "../../hooks/useSettings";
 import { selectCategories } from "../../store/categoriesSlice";
 import { upserted } from "../../store/downloadsSlice";
+import FolderField from "../Shared/FolderField";
 import Modal from "../Shared/Modal";
 import ToggleGroup from "../Shared/ToggleGroup";
 import { fieldEdge } from "../Shared/fieldEdge";
@@ -80,9 +82,8 @@ export default function AddDownloadModal({ onClose }) {
           <label htmlFor="add-dir" style={{...label,flex:"none"}}>SAVE TO FOLDER</label>
           {whose&&<span id="add-dir-note" title={whose} style={noteStyle}>{whose}</span>}
         </div>
-        <input id="add-dir" value={directory} onChange={e=>setTyped(e.target.value)} spellCheck={false}
-          aria-describedby={whose?"add-dir-note":undefined}
-          aria-invalid={shown?.field==="directory"} style={{...field(shown?.field==="directory"),marginBottom:14}}/>
+        <FolderField id="add-dir" value={directory} onChange={setTyped} what="the folder to save to" busy={busy}
+          describedBy={whose?"add-dir-note":undefined} invalid={shown?.field==="directory"} style={{marginBottom:14}}/>
 
         <label htmlFor="add-name" style={label}>FILE NAME</label>
         <input id="add-name" value={fileName} onChange={e=>{setFileName(e.target.value);setEdited(true);}} spellCheck={false}

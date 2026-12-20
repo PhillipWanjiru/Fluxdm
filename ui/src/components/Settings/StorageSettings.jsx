@@ -2,7 +2,7 @@
 import React from "react";
 import { useSettings } from "../../hooks/useSettings";
 import { hasControlChars, isAbsoluteDirectory } from "../../model/destination";
-import { fieldEdge } from "../Shared/fieldEdge";
+import FolderField from "../Shared/FolderField";
 
 export default function StorageSettings() {
   const { settings, update } = useSettings();
@@ -12,9 +12,8 @@ export default function StorageSettings() {
     <div style={{display:"flex",flexDirection:"column",gap:16,maxWidth:400}}>
       <div>
         <label htmlFor="default-dir" style={{fontSize:10,color:"var(--text-dim)",letterSpacing:1,display:"block",marginBottom:6}}>DEFAULT DOWNLOAD FOLDER</label>
-        <input id="default-dir" value={settings.downloadDir} onChange={e=>update({downloadDir:e.target.value})} spellCheck={false}
-          aria-invalid={bad} aria-describedby="default-dir-help"
-          style={{width:"100%",background:"var(--bg-panel)",border:fieldEdge(bad),borderRadius:6,padding:"9px 12px",color:"var(--text-strong)",fontFamily:"monospace",fontSize:12,boxSizing:"border-box"}}/>
+        <FolderField id="default-dir" value={settings.downloadDir} onChange={(dir)=>update({downloadDir:dir})} what="the default download folder"
+          invalid={bad} describedBy="default-dir-help" inputStyle={{background:"var(--bg-panel)",padding:"9px 12px",fontFamily:"monospace"}}/>
         <div id="default-dir-help" style={{fontSize:9,color:bad?"var(--red)":"var(--text-dim)",marginTop:6}}>
           {bad
             ? "Not saved: use an absolute path, or one that starts with ~/."

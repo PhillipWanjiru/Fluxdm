@@ -21,7 +21,10 @@ beforeEach(() => {
   getCategories.mockReset();
   getCategories.mockResolvedValue(daemonCategories().map(categoryFromDaemon));
 });
-afterEach(() => window.localStorage.clear());
+afterEach(() => {
+  window.localStorage.clear();
+  delete window.fluxdm; /* the desktop shell's dialog, where a test gives the page one */
+});
 
 function setup() {
   const store = makeStore({ settings: { ...initialSettings } });
@@ -94,6 +97,38 @@ describe("storage settings", () => {
     expect(input).toHaveAttribute("aria-invalid", "true");
     expect(screen.getByText(/Not saved/)).toBeInTheDocument();
     expect(loadSettings().downloadDir).toBeUndefined(); // nothing unusable is stored: the next start uses the default
+  });
+});
+
+describe("choosing the default folder in the system's dialog", () => {
+  const browse = () => screen.getByRole("button", { name: "Browse for the default download folder" });
+
+  test("is not offered in a plain browser", async () => {
+    const { user } = setup();
+    await user.click(screen.getByRole("button", { name: "Storage" }));
+    expect(screen.queryByRole("button", { name: /browse/i })).not.toBeInTheDocument();
+  });
+
+  test("opens at the folder that is set, and what is chosen becomes the default, and is kept for the next start", async () => {
+    const pick = jest.fn(() => Promise.resolve("/mnt/big/dl"));
+    window.fluxdm = { pickFolder: pick };
+    const { store, user } = setup();
+    await user.click(screen.getByRole("button", { name: "Storage" }));
+    await user.click(browse());
+
+    expect(pick).toHaveBeenCalledWith("~/Downloads");
+    expect(screen.getByLabelText("DEFAULT DOWNLOAD FOLDER")).toHaveValue("/mnt/big/dl");
+    expect(store.getState().settings.downloadDir).toBe("/mnt/big/dl");
+    expect(loadSettings().downloadDir).toBe("/mnt/big/dl");
+  });
+
+  test("changes nothing when the dialog is given up", async () => {
+    window.fluxdm = { pickFolder: jest.fn(() => Promise.resolve("")) };
+    const { store, user } = setup();
+    await user.click(screen.getByRole("button", { name: "Storage" }));
+    await user.click(browse());
+    expect(store.getState().settings.downloadDir).toBe("~/Downloads");
+    expect(loadSettings().downloadDir).toBeUndefined();
   });
 });
 
