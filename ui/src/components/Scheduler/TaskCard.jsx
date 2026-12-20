@@ -1,9 +1,11 @@
 /* FluxDM — Scheduler/TaskCard.jsx
  * One scheduled task: which download it starts, when, how often, and whether it is still to run. `download` is the
- * download it names as the list knows it, or null when the list does not have it (it was removed). */
+ * download it names as the list knows it, or null when the list does not have it (it was removed). A task that repeats
+ * by the clock of a zone is shown on that clock, and names the zone unless it is the one of this computer. */
 import React from "react";
-import { Phase, describeRepeat, formatWhen, phaseOf } from "../../model/tasks";
+import { Phase, describeRepeat, phaseOf } from "../../model/tasks";
 import { formatEta } from "../../model/format";
+import { browserZone, formatWhen } from "../../model/zones";
 import { TONES } from "../Shared/tones";
 
 /* The label of a phase is read, so it needs 4.5:1 on the badge's own tint. */
@@ -14,7 +16,7 @@ export const PHASE_BADGES = {
 };
 
 function timeLine(task, phase, nowSecs) {
-  const when = formatWhen(task.triggerAt);
+  const when = formatWhen(task.triggerAt, task.zone);
   if (phase === Phase.WAITING) return `Starts ${when} (in ${formatEta(task.triggerAt - nowSecs)})`;
   if (phase === Phase.DUE) return `Due ${when}: starting now`;
   return `Ran ${when}`;
@@ -63,6 +65,7 @@ export default function TaskCard({ task, download, nowSecs, busy = false, onDele
         <div style={{ fontSize: 10, color: "var(--text-main)", marginTop: 4 }}>
           {timeLine(task, phase, nowSecs)}
           {repeats ? ` · ${describeRepeat(task.repeatSecs)}` : ""}
+          {repeats && task.zone && task.zone !== browserZone() ? ` · ${task.zone}` : ""}
         </div>
       </div>
       <button

@@ -9,7 +9,8 @@ export async function getTasks() {
   return data.map(taskFromDaemon);
 }
 
-/* task: { downloadId, triggerAt (epoch seconds), repeatSecs?, enabled? } */
+/* task: { downloadId, triggerAt (epoch seconds), repeatSecs?, zone? }. The zone goes to the daemon only with a repeat of
+ * whole days (model/tasks.js, taskToDaemon). */
 export const createTask = async (task) => taskFromDaemon((await client.post("/scheduler", taskToDaemon(task))).data);
 
 export const deleteTask = async (id) => {

@@ -5,10 +5,12 @@ import { Provider } from "react-redux";
 import { makeStore } from "../../store";
 import { received } from "../../store/downloadsSlice";
 import SchedulerView, { REFRESH_MS } from "./SchedulerView";
+import ScheduleForm from "./ScheduleForm";
 import { createTask, deleteTask, getTasks } from "../../api/scheduler";
 import { ApiError } from "../../api/errors";
 import { fromDaemon } from "../../model/downloads";
-import { formatWhen, parseLocalTime } from "../../model/tasks";
+import * as zones from "../../model/zones";
+import { browserZone, formatWhen, resolveLocal, wallClock } from "../../model/zones";
 import { daemonDownload } from "../../testing/fixtures";
 
 jest.mock("../../api/scheduler");
@@ -18,7 +20,15 @@ const secs = (offset = 0) => Math.floor(NOW.getTime() / 1000) + offset;
 
 const dl = (id, status, name, over = {}) =>
   fromDaemon(daemonDownload({ id, status, speedBps: 0, filePath: `/d/${name}`, url: `https://example.com/${name}`, ...over }));
-const task = (over) => ({ id: 1, downloadId: 2, triggerAt: secs(3600), repeatSecs: 0, enabled: true, ...over });
+const task = (over) => ({ id: 1, downloadId: 2, triggerAt: secs(3600), repeatSecs: 0, zone: null, enabled: true, ...over });
+
+/* A zone that is not this computer's, whichever computer this runs on. */
+const away = browserZone() === "Asia/Tokyo" ? "Europe/Paris" : "Asia/Tokyo";
+/* What a time typed into the form is, on the clocks of a zone. */
+const at = (text, zone = browserZone()) => resolveLocal(text, zone).secs;
+/* A time that is in the future on the clocks of any zone, whichever this computer is set to: NOW is noon on 5 November
+ * here, which is at latest midnight at the start of the 6th in UTC, and no clock is more than 14 hours ahead of it. */
+const LATER = "2026-11-08T12:00";
 
 /* one download in each state */
 const downloads = () => [
@@ -70,6 +80,7 @@ const tick = (ms) => act(async () => { jest.advanceTimersByTime(ms); for (let i 
 
 const cards = () => within(screen.getByRole("list", { name: "Scheduled tasks" })).getAllByRole("listitem");
 const whenField = () => screen.getByLabelText("START AT");
+const zoneField = () => screen.getByLabelText("TIME ZONE");
 const pick = async (user, name) => user.selectOptions(screen.getByLabelText("DOWNLOAD"), name);
 const submit = (user) => user.click(screen.getByRole("button", { name: "SCHEDULE" }));
 
@@ -119,6 +130,47 @@ describe("the list of tasks", () => {
 
     expect(gone).toHaveTextContent("Download #99");
     expect(gone).toHaveTextContent("No longer in the list of downloads");
+  });
+
+  test("a repeat that keeps the clock of a zone is shown on that clock, and names the zone when it is not this computer's", async () => {
+    await setup({
+      tasks: [
+        task({ id: 1, downloadId: 2, triggerAt: secs(3600), repeatSecs: 86400, zone: away }),
+        task({ id: 2, downloadId: 5, triggerAt: secs(7200), repeatSecs: 604800, zone: browserZone() }),
+        task({ id: 3, downloadId: 5, triggerAt: secs(10800), repeatSecs: 0, zone: null }),
+        task({ id: 4, downloadId: 5, triggerAt: secs(14400), repeatSecs: 0, zone: away }), /* the daemon keeps a zone only for whole days */
+        task({ id: 5, downloadId: 5, triggerAt: secs(18000), repeatSecs: 3600, zone: null }), /* every hour has no clock to keep */
+      ],
+    });
+    const [far, home, once, onceWithZone, hourly] = cards();
+
+    expect(far).toHaveTextContent(`Starts ${formatWhen(secs(3600), away)} (in 1h 00m) · Every day · ${away}`);
+    expect(home).toHaveTextContent(`Starts ${formatWhen(secs(7200), browserZone())} (in 2h 00m) · Every week`);
+    expect(home).not.toHaveTextContent(browserZone());
+    expect(once).not.toHaveTextContent("·");
+    expect(onceWithZone).not.toHaveTextContent("·");
+    expect(onceWithZone).not.toHaveTextContent(away);
+    expect(hourly).toHaveTextContent("· Every hour");
+    expect(hourly).not.toHaveTextContent("null");
+    expect(hourly).not.toHaveTextContent("Every hour ·");
+  });
+
+  test("a time is read on the clocks of the task's zone, and on this computer's when the task has none", async () => {
+    /* On a computer set to the zone of a task, or to UTC, the two clocks tell the same time, so what is asked for is read. */
+    const shown = jest.spyOn(zones, "formatWhen").mockImplementation((epochSecs, zone) => `${epochSecs}@${zone ?? "this computer"}`);
+    try {
+      await setup({
+        tasks: [
+          task({ id: 1, downloadId: 2, triggerAt: secs(3600), repeatSecs: 86400, zone: away }),
+          task({ id: 2, downloadId: 5, triggerAt: secs(7200) }),
+        ],
+      });
+      const [zoned, plain] = cards();
+      expect(zoned).toHaveTextContent(`Starts ${secs(3600)}@${away} (in 1h 00m)`);
+      expect(plain).toHaveTextContent(`Starts ${secs(7200)}@this computer (in 2h 00m)`);
+    } finally {
+      shown.mockRestore();
+    }
   });
 
   test("a task whose time has come is due until the daemon has run it", async () => {
@@ -200,13 +252,90 @@ describe("the form", () => {
     await flush();
 
     expect(createTask).toHaveBeenCalledTimes(1);
-    expect(createTask).toHaveBeenCalledWith({ downloadId: 2, triggerAt: parseLocalTime("2026-11-06T02:00"), repeatSecs: 86400 });
+    expect(createTask).toHaveBeenCalledWith({ downloadId: 2, triggerAt: at("2026-11-06T02:00"), repeatSecs: 86400, zone: browserZone() });
     expect(cards()).toHaveLength(1);
     expect(cards()[0]).toHaveTextContent("paused.iso");
     expect(cards()[0]).toHaveTextContent("Every day");
     expect(screen.getByLabelText("DOWNLOAD")).toHaveValue("");
     expect(whenField()).toHaveValue("");
     expect(screen.getByLabelText("REPEAT")).toHaveValue("0");
+    /* and the empty form is not scolded for being empty: nothing has been tried yet */
+    expect(screen.getByLabelText("DOWNLOAD")).toHaveAttribute("aria-invalid", "false");
+    expect(whenField()).toHaveAttribute("aria-invalid", "false");
+    expect(screen.queryByText("Choose a download.")).not.toBeInTheDocument();
+    expect(screen.queryByText("Choose when to start it.")).not.toBeInTheDocument();
+  });
+
+  test("starts on the zone this computer is set to, whichever that is", async () => {
+    /* A computer set to UTC, as the one these tests run on may be, cannot tell UTC from its own zone, so it is made to say
+     * it is in Nairobi. */
+    const real = Intl.DateTimeFormat.prototype.resolvedOptions;
+    const nairobi = jest.spyOn(Intl.DateTimeFormat.prototype, "resolvedOptions").mockImplementation(function resolvedOptions() {
+      return { ...real.call(this), timeZone: "Africa/Nairobi" };
+    });
+    try {
+      await setup();
+      expect(zoneField()).toHaveValue("Africa/Nairobi");
+      const here = within(screen.getByRole("group", { name: "This computer" })).getAllByRole("option");
+      expect(here.map((o) => o.textContent)).toEqual(["Africa/Nairobi"]);
+    } finally {
+      nairobi.mockRestore();
+    }
+  });
+
+  test("reads the time on the clocks of the zone chosen, sends that zone, and keeps it for the next task", async () => {
+    const { user } = await setup();
+    createTask.mockImplementation(async (t) => ({ ...t, id: 11, enabled: true }));
+    expect(zoneField()).toHaveValue(browserZone());
+
+    await pick(user, "paused.iso (paused)");
+    fireEvent.change(whenField(), { target: { value: LATER } });
+    await user.selectOptions(zoneField(), away);
+    await user.selectOptions(screen.getByLabelText("REPEAT"), "Every day");
+    await submit(user);
+    await flush();
+
+    expect(createTask).toHaveBeenCalledWith({ downloadId: 2, triggerAt: at(LATER, away), repeatSecs: 86400, zone: away });
+    expect(cards()[0]).toHaveTextContent(`Every day · ${away}`);
+    expect(zoneField()).toHaveValue(away); /* a person's time zone is not something that changes from one task to the next */
+    expect(whenField()).toHaveValue("");
+  });
+
+  test("says that a repeat of whole days keeps its clock time, and what the time is here", async () => {
+    const { user } = await setup();
+    expect(zoneField()).toHaveAccessibleDescription("");
+
+    await user.selectOptions(screen.getByLabelText("REPEAT"), "Every week");
+    expect(zoneField()).toHaveAccessibleDescription("A repeat of whole days keeps this clock time when the clocks change.");
+
+    await user.selectOptions(zoneField(), away);
+    fireEvent.change(whenField(), { target: { value: LATER } });
+    expect(whenField()).toHaveAccessibleDescription(`That is ${formatWhen(at(LATER, away))} here.`);
+  });
+
+  test("refuses a time the clocks skip, naming the zone, and asks the daemon nothing", async () => {
+    const { user } = await setup();
+    await pick(user, "paused.iso (paused)");
+    await user.selectOptions(zoneField(), "America/New_York");
+    fireEvent.change(whenField(), { target: { value: "2027-03-14T02:30" } }); /* the clocks there go from 02:00 to 03:00 */
+    await submit(user);
+
+    expect(whenField()).toHaveAttribute("aria-invalid", "true");
+    expect(screen.getByText("That time does not exist in America/New_York: the clocks skip it.")).toBeInTheDocument();
+    expect(createTask).not.toHaveBeenCalled();
+  });
+
+  test("takes the first of a time the clocks read twice", async () => {
+    const { user } = await setup();
+    createTask.mockImplementation(async (t) => ({ ...t, id: 11, enabled: true }));
+    await pick(user, "paused.iso (paused)");
+    await user.selectOptions(zoneField(), "America/New_York");
+    fireEvent.change(whenField(), { target: { value: "2027-11-07T01:30" } }); /* 05:30 UTC, and again at 06:30 UTC */
+    expect(screen.getByText(/comes twice that day/)).toBeInTheDocument();
+    await submit(user);
+    await flush();
+
+    expect(createTask).toHaveBeenCalledWith({ downloadId: 2, triggerAt: Date.UTC(2027, 10, 7, 5, 30) / 1000, repeatSecs: 0, zone: "America/New_York" });
   });
 
   test("a task that runs once is made with no repeat", async () => {
@@ -216,7 +345,7 @@ describe("the form", () => {
     fireEvent.change(whenField(), { target: { value: "2026-11-05T23:30" } });
     await submit(user);
     await flush();
-    expect(createTask).toHaveBeenCalledWith({ downloadId: 5, triggerAt: parseLocalTime("2026-11-05T23:30"), repeatSecs: 0 });
+    expect(createTask).toHaveBeenCalledWith({ downloadId: 5, triggerAt: at("2026-11-05T23:30"), repeatSecs: 0, zone: browserZone() });
   });
 
   test("the picker does not offer a time that has passed", async () => {
@@ -244,6 +373,25 @@ describe("the form", () => {
     expect(createTask).not.toHaveBeenCalled();
   });
 
+  test("says nothing about the time until the form has been tried", async () => {
+    const { user } = await setup();
+    await pick(user, "paused.iso (paused)"); /* no time yet, which a try would refuse */
+    expect(whenField()).toHaveAttribute("aria-invalid", "false");
+    expect(whenField()).toHaveAccessibleDescription("");
+    expect(screen.queryByText("Choose when to start it.")).not.toBeInTheDocument();
+
+    fireEvent.change(whenField(), { target: { value: "2026-11-05T11:00" } }); /* an hour ago */
+    expect(whenField()).toHaveAttribute("aria-invalid", "false");
+    expect(screen.queryByText("Choose a time in the future.")).not.toBeInTheDocument();
+  });
+
+  test("measures the future by the clock it is given, and offers nothing before it", () => {
+    const later = Date.UTC(2030, 0, 1, 12, 0, 0);
+    render(<ScheduleForm candidates={[{ id: 2, name: "paused.iso", state: "paused" }]} onCreate={jest.fn()} now={() => later} />);
+    expect(whenField()).toHaveAttribute("min", wallClock(later, browserZone()));
+    expect(whenField()).not.toHaveAttribute("min", wallClock(NOW.getTime(), browserZone()));
+  });
+
   test("a time that was in the future when typed but is not any more is not sent", async () => {
     const { user } = await setup();
     await pick(user, "paused.iso (paused)");
@@ -267,6 +415,43 @@ describe("the form", () => {
     expect(whenField()).toHaveValue("2026-11-06T02:00");
     expect(screen.getByRole("button", { name: "SCHEDULE" })).toBeEnabled();
     expect(screen.queryByRole("list", { name: "Scheduled tasks" })).not.toBeInTheDocument();
+  });
+
+  test.each([
+    ["the time", async () => fireEvent.change(whenField(), { target: { value: "2026-11-06T03:00" } })],
+    ["the zone", (user) => user.selectOptions(zoneField(), away)],
+    ["the repeat", (user) => user.selectOptions(screen.getByLabelText("REPEAT"), "Every day")],
+    ["the download", (user) => pick(user, "failed.iso (failed)")],
+  ])("what the daemon refused is not said any more once %s is changed", async (_what, change) => {
+    const { user } = await setup();
+    createTask.mockRejectedValue(new ApiError("The daemon is not ready (is fluxdm-core running?).", { kind: "unavailable", status: 503 }));
+    await pick(user, "paused.iso (paused)");
+    fireEvent.change(whenField(), { target: { value: "2026-11-06T02:00" } });
+    await submit(user);
+    await flush();
+    expect(screen.getByRole("alert")).toHaveTextContent("The daemon is not ready");
+
+    await change(user);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  test("what the daemon refused is gone when the next try is sent, and stays gone when that works", async () => {
+    const { user } = await setup();
+    createTask.mockRejectedValueOnce(new ApiError("The daemon is not ready (is fluxdm-core running?).", { kind: "unavailable", status: 503 }));
+    await pick(user, "paused.iso (paused)");
+    fireEvent.change(whenField(), { target: { value: "2026-11-06T02:00" } });
+    await submit(user);
+    await flush();
+    expect(screen.getByRole("alert")).toHaveTextContent("The daemon is not ready");
+
+    let finish;
+    createTask.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    await submit(user);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument(); /* while it is being sent */
+
+    await act(async () => finish({ id: 11, downloadId: 2, triggerAt: at("2026-11-06T02:00"), repeatSecs: 0, zone: null, enabled: true }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(cards()).toHaveLength(1);
   });
 
   test("keeps the button clear of the hints above it, with one gap and not two", async () => {
@@ -294,11 +479,17 @@ describe("the form", () => {
     fireEvent.change(whenField(), { target: { value: "2026-11-06T02:00" } });
     await submit(user);
     expect(screen.getByRole("button", { name: "SCHEDULING…" })).toBeDisabled();
+    expect(whenField()).toBeDisabled(); /* what is being sent is not changed under it */
+    expect(zoneField()).toBeDisabled();
+    expect(screen.getByLabelText("REPEAT")).toBeDisabled();
     fireEvent.submit(screen.getByRole("form", { name: "NEW SCHEDULE" }));
     expect(createTask).toHaveBeenCalledTimes(1);
 
     await act(async () => finish({ id: 1, downloadId: 2, triggerAt: secs(3600), repeatSecs: 0, enabled: true }));
     expect(cards()).toHaveLength(1);
+    expect(whenField()).toBeEnabled();
+    expect(zoneField()).toBeEnabled();
+    expect(screen.getByLabelText("REPEAT")).toBeEnabled();
   });
 
   test("a read that was under way does not make the new task disappear", async () => {

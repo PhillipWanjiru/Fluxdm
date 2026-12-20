@@ -1,11 +1,16 @@
 /* FluxDM — model/tasks.js
  * A scheduled task: at `triggerAt` the daemon resumes download `downloadId`; with `repeatSecs` above 0 it does
- * so again that many seconds after each run, otherwise the task switches itself off (service/SchedulerService,
- * which looks every 10 seconds, so a task fires up to 10 seconds late). Times are epoch seconds.
+ * so again, otherwise the task switches itself off (service/SchedulerService, which looks every 10 seconds, so a
+ * task fires up to 10 seconds late). Times are epoch seconds.
  *
- * The daemon checks nothing when a task is created (api/SchedulerController takes the body as it is), so what
- * makes a sensible task is decided here: validateTask(). */
+ * A repeat of a whole number of days follows the clock of the task's `zone`: "every day at 02:00" is at 02:00 there
+ * also after the clocks change for summer time (service/Recurrence). Any other repeat is that many real seconds
+ * apart, and has no zone.
+ *
+ * The daemon refuses a task that makes no sense (api/SchedulerController: 400, 404 or 409, with a reason fit to
+ * show), but what the form can tell as the user types is told at once: validateTask(). */
 import { State } from "./downloads";
+import { isKnownZone, resolveLocal } from "./zones";
 
 const whole = (v) => {
   const n = Number(v);
@@ -19,13 +24,24 @@ export function taskFromDaemon(json) {
     downloadId: t.downloadId == null ? null : Number(t.downloadId),
     triggerAt: whole(t.triggerAt),
     repeatSecs: whole(t.repeatSecs),
+    zone: typeof t.zone === "string" && t.zone ? t.zone : null, /* only a repeat of whole days has one */
     enabled: t.enabled !== false,
   };
 }
 
-/* The body of POST /api/scheduler for a new task. */
-export function taskToDaemon({ downloadId, triggerAt, repeatSecs = 0, enabled = true }) {
-  return { downloadId, triggerAt, repeatSecs, enabled };
+/* Whether a repeat follows the clock of a zone: a whole number of days, at least one (Recurrence.followsClock). */
+export const followsClock = (repeatSecs) => {
+  const secs = whole(repeatSecs);
+  return secs >= 86400 && secs % 86400 === 0;
+};
+
+/* The body of POST /api/scheduler for a new task: the four things the daemon reads (a ScheduleDraft). The zone goes
+ * only with a repeat that follows a clock: for any other task the daemon does not read it, and the time sent is
+ * already the moment that was typed for. */
+export function taskToDaemon({ downloadId, triggerAt, repeatSecs = 0, zone }) {
+  const body = { downloadId, triggerAt, repeatSecs };
+  if (followsClock(repeatSecs) && zone) body.zone = zone;
+  return body;
 }
 
 /* ── What a task is for ───────────────────────────────────────────────────────────────────────────────────── */
@@ -78,45 +94,22 @@ export function sortTasks(tasks) {
   });
 }
 
-/* ── Times ────────────────────────────────────────────────────────────────────────────────────────────────── */
-
-const LOCAL_TIME = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/;
-
-/* The text of a datetime-local input ("2026-11-06T02:00", in the user's own time zone) as epoch seconds; null
- * when it is empty, malformed, or not a real time (30 February, or the hour that is skipped when the clocks go
- * forward). */
-export function parseLocalTime(text) {
-  const match = LOCAL_TIME.exec(text || "");
-  if (!match) return null;
-  const [year, month, day, hour, minute, second] = match.slice(1).map((part) => Number(part ?? 0)); /* seconds are optional */
-  const date = new Date(year, month - 1, day, hour, minute, second);
-  const real =
-    date.getFullYear() === year && date.getMonth() === month - 1 && date.getDate() === day &&
-    date.getHours() === hour && date.getMinutes() === minute && date.getSeconds() === second;
-  return real ? Math.floor(date.getTime() / 1000) : null;
-}
-
-/* A moment (epoch milliseconds) as the text of a datetime-local input, to the minute. */
-export function toLocalInput(ms) {
-  const d = new Date(ms);
-  const pad = (n, width = 2) => String(n).padStart(width, "0");
-  return `${pad(d.getFullYear(), 4)}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
-
-/* A task's time as the list shows it, in the user's language and time zone. */
-export const formatWhen = (epochSecs) =>
-  new Date(epochSecs * 1000).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
-
 /* ── Checking a new task ──────────────────────────────────────────────────────────────────────────────────── */
 
-/* The first thing wrong with a task about to be created, as { field: "download" | "when", message }, or null.
- * `when` is the text of the datetime-local input, `nowMs` the time to measure "in the future" against. */
-export function validateTask({ downloadId, when, nowMs }) {
-  if (!Number.isInteger(downloadId)) return { field: "download", message: "Choose a download." };
-  const triggerAt = parseLocalTime(when);
-  if (triggerAt === null) {
-    return { field: "when", message: when ? "That is not a valid date and time." : "Choose when to start it." };
-  }
-  if (triggerAt * 1000 <= nowMs) return { field: "when", message: "Choose a time in the future." };
+/* What is wrong with the time of a task about to be created, as { field: "when" | "zone", message }, or null. `when` is
+ * the text of the datetime-local input, read on the clocks of `zone`; `nowMs` is the time to measure "in the future"
+ * against. */
+export function validateWhen({ when, zone, nowMs }) {
+  if (!isKnownZone(zone)) return { field: "zone", message: "Choose a time zone." };
+  const time = resolveLocal(when, zone);
+  if (time.kind === "skipped") return { field: "when", message: `That time does not exist in ${zone}: the clocks skip it.` };
+  if (time.kind === "invalid") return { field: "when", message: when ? "That is not a valid date and time." : "Choose when to start it." };
+  if (time.secs * 1000 <= nowMs) return { field: "when", message: "Choose a time in the future." };
   return null;
+}
+
+/* The first thing wrong with a task about to be created, as { field: "download" | "when" | "zone", message }, or null. */
+export function validateTask({ downloadId, when, zone, nowMs }) {
+  if (!Number.isInteger(downloadId)) return { field: "download", message: "Choose a download." };
+  return validateWhen({ when, zone, nowMs });
 }

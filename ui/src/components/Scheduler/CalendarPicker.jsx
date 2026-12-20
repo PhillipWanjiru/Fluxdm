@@ -1,16 +1,18 @@
 /* FluxDM — Scheduler/CalendarPicker.jsx
- * A date and time in the user's own time zone, with the browser's native picker. `value` and `onChange` use the
- * input's own text ("2026-11-06T02:00"); model/tasks.js turns that into the epoch seconds the daemon wants. */
+ * A date and time, with the browser's native picker. `value` and `onChange` use the input's own text
+ * ("2026-11-06T02:00"), which says nothing of a time zone: what moment it is depends on the zone the parent reads it
+ * in, and model/zones.js (resolveLocal) turns it into the epoch seconds the daemon wants. */
 import React from "react";
 import { fieldEdge } from "../Shared/fieldEdge";
 
-export default function CalendarPicker({ id, value, onChange, min, invalid = false, describedBy }) {
+export default function CalendarPicker({ id, value, onChange, min, invalid = false, disabled = false, describedBy }) {
   return (
     <input
       id={id}
       type="datetime-local"
       value={value}
       min={min}
+      disabled={disabled}
       onChange={(e) => onChange(e.target.value)}
       aria-invalid={invalid}
       aria-describedby={describedBy}

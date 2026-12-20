@@ -274,11 +274,18 @@ describe("the sources", () => {
     const FIELD = /<(?:input|select|textarea)\b/;
     const withFields = shipped(".jsx").filter(({ text }) => FIELD.test(text));
 
+    /* A form that wears the look another file makes has its edge from where the look is made, and that file is among
+     * those checked. (The scheduler's form has the look of the scheduler's three fields, so that the new-download dialog
+     * and the form do not each carry a copy of it.) */
+    const WEARS = { "components/Scheduler/ScheduleForm.jsx": "components/Scheduler/ScheduleFields.jsx" };
+    const own = withFields.map(({ file }) => file).filter((file) => !(file in WEARS));
+
     test("is found: the fields of the dialogs, the settings and the scheduler, and the field every folder is typed in", () => {
       expect(withFields.map(({ file }) => file)).toEqual(
         expect.arrayContaining([
           "components/Modals/AddDownloadModal.jsx",
           "components/Scheduler/CalendarPicker.jsx",
+          "components/Scheduler/ScheduleFields.jsx",
           "components/Scheduler/ScheduleForm.jsx",
           "components/Settings/GlobalLimit.jsx",
           "components/Shared/FolderField.jsx",
@@ -286,10 +293,18 @@ describe("the sources", () => {
       );
     });
 
-    test.each(withFields.map(({ file }) => file))("takes its edge from fieldEdge: %s", (file) => {
+    test.each(own)("takes its edge from fieldEdge: %s", (file) => {
       const { text } = withFields.find((source) => source.file === file);
       expect(text).toMatch(/import \{ fieldEdge \} from "[./]+\/Shared\/fieldEdge"|import \{ fieldEdge \} from "\.\/fieldEdge"/);
       expect(text).toMatch(/border: ?fieldEdge\(/);
+    });
+
+    test.each(Object.entries(WEARS))("%s takes the look of its fields from %s, which is checked above", (file, lender) => {
+      const { text } = withFields.find((source) => source.file === file);
+      expect(own).toContain(lender);
+      expect(text).toMatch(/import ScheduleFields, \{ SCHEDULER_LOOK \} from "\.\/ScheduleFields"/);
+      expect(text).toMatch(/const \{[^}]*\bfield\b[^}]*\} = SCHEDULER_LOOK;/);
+      expect(text).toMatch(/style=\{field\(/); /* and draws a field with it, which is why it is here */
     });
 
     test("does not spell the hairline of a panel as its edge", () => {
