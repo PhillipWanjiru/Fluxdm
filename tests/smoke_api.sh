@@ -11,7 +11,9 @@
 #   keeps     ~/.fluxdm and the runtime directory mode 0700, the token file mode 0600, the core socket inside it
 #
 # This is the test for what tests/run_daemon_tests.sh cannot reach: how Spring itself wires the request filter,
-# the STOMP interceptor and the CORS settings. The Java logic behind them is covered by ApiSecurityTest.
+# the STOMP interceptor and the CORS settings, and how it binds the JSON bodies, path variables and request
+# parameters of the categories, the schedule and a download added paused. The Java logic behind them is covered by
+# ApiSecurityTest, CategoryServiceTest, SchedulerTest and DownloadServiceTest.
 #
 # Needs: java (21), curl, python3, the daemon jar (mvn -f daemon/pom.xml -DskipTests package) and the core
 # (make -C core).
@@ -39,7 +41,7 @@ while [[ $# -gt 0 ]]; do
         --core)     CORE="${2:?--core needs a path}"; shift ;;
         --port)     PORT="${2:?--port needs a number}"; shift ;;
         --keep)     KEEP=1 ;;
-        -h|--help)  sed -n '2,23p' "$0"; exit 0 ;;
+        -h|--help)  sed -n '2,25p' "$0"; exit 0 ;;
         *)          echo "unknown option: $1" >&2; exit 2 ;;
     esac
     shift
@@ -490,6 +492,88 @@ for method in PUT DELETE; do
     expect_status "a preflight for $method from the UI's origin is answered without a token" 200 204
     expect_header "...and allows $method, which the Settings tab needs to change and delete" Access-Control-Allow-Methods "$method"
 done
+
+# ── Schedule tasks, and a download added paused ───────────────────────────────
+# The rules behind these answers are covered by SchedulerTest and DownloadServiceTest; what only the real daemon shows
+# is that Spring binds the request (four fields), the ?paused= parameter and the {id}, that each refusal reaches the
+# page as the status and the message it shows, and that a download added paused stays paused instead of being started.
+info "Schedule tasks and a download added paused (what the Scheduler page and the new-download dialog use)"
+req "$BASE/api/scheduler"
+expect_status "the schedule needs the token like everything else" 401
+req -H "$AUTH" "$BASE/api/scheduler"
+expect_status "the right token reads it" 200
+check "...and on a first start it holds no task" "the body is $(head -c 200 "$WORK/body")" \
+      test "$(tr -d ' \r\n' < "$WORK/body")" = "[]"
+
+PAUSED_PATH="$HOME_DIR/Downloads/smoke-paused.bin"
+PAUSED_JSON="{\"url\":\"http://127.0.0.1:9/smoke-paused.bin\",\"filePath\":\"$PAUSED_PATH\"}"
+req -X POST -H "$AUTH" -H "$JSON_TYPE" --data "$PAUSED_JSON" "$BASE/api/downloads?paused=true"
+expect_status "a download can be added paused" 200
+expect_body   "...and it is answered as paused (status 2), not as started" '"status":2'
+DL_ID="$(grep -o '"id":[0-9]*' "$WORK/body" | head -1 | cut -d: -f2)"
+if [[ "$DL_ID" =~ ^[0-9]+$ ]]; then
+    pass "...and it comes back with an id ($DL_ID)"
+else
+    fail "...and it comes back with an id — the body is $(head -c 200 "$WORK/body")"
+    DL_ID=""
+fi
+
+if [[ -n "$DL_ID" ]]; then
+    sleep 1                                       # long enough for a start that should not have happened to show
+    req -H "$AUTH" "$BASE/api/downloads/$DL_ID"
+    expect_status "the download can be read" 200
+    expect_body   "...and is still paused a second later: nothing started it" '"status":2'
+    req -X POST -H "$AUTH" -H "$JSON_TYPE" --data "$PAUSED_JSON" "$BASE/api/downloads?paused=true"
+    expect_status "another download cannot take its file, paused or not" 409
+
+    FIRST=$(( $(date +%s) + 30 * 86400 ))
+    req -X POST -H "$AUTH" -H "$JSON_TYPE" \
+        --data "{\"downloadId\":$DL_ID,\"triggerAt\":$FIRST,\"repeatSecs\":86400,\"zone\":\"Africa/Nairobi\"}" "$BASE/api/scheduler"
+    expect_status "a task that repeats every day by the clock of a time zone can be made" 200
+    expect_body   "...for that download" "\"downloadId\":$DL_ID"
+    expect_body   "...with the zone it was given" '"zone":"Africa/Nairobi"'
+    expect_body   "...and the repeat" '"repeatSecs":86400'
+    expect_body   "...its next run is the first run it was given" "\"triggerAt\":$FIRST"
+    expect_body   "...the series is counted from that run" "\"anchorAt\":$FIRST"
+    expect_body   "...and it is switched on" '"enabled":true'
+    TASK_ID="$(grep -o '"id":[0-9]*' "$WORK/body" | head -1 | cut -d: -f2)"
+    if [[ "$TASK_ID" =~ ^[0-9]+$ ]]; then
+        pass "...and it comes back with an id ($TASK_ID)"
+    else
+        fail "...and it comes back with an id — the body is $(head -c 200 "$WORK/body")"
+        TASK_ID=""
+    fi
+
+    req -X POST -H "$AUTH" -H "$JSON_TYPE" --data "{\"downloadId\":999999,\"triggerAt\":$FIRST}" "$BASE/api/scheduler"
+    expect_status "a task for a download that is not there is a 404" 404
+    expect_body   "...saying which" '"error":"no download with id 999999"'
+    req -X POST -H "$AUTH" -H "$JSON_TYPE" --data "{\"downloadId\":$DL_ID,\"triggerAt\":$FIRST,\"repeatSecs\":30}" "$BASE/api/scheduler"
+    expect_status "a repeat shorter than a minute is refused" 400
+    expect_body   "...saying what a repeat may be" 'repeatSecs must be'
+    req -X POST -H "$AUTH" -H "$JSON_TYPE" \
+        --data "{\"downloadId\":$DL_ID,\"triggerAt\":$FIRST,\"repeatSecs\":86400,\"zone\":\"Mars/Olympus\"}" "$BASE/api/scheduler"
+    expect_status "a time zone the daemon does not know is refused" 400
+    expect_body   "...saying so" 'is not a time zone this daemon knows'
+    req -X POST -H "$AUTH" -H "$JSON_TYPE" --data "{\"downloadId\":$DL_ID}" "$BASE/api/scheduler"
+    expect_status "a task without a time is refused" 400
+    expect_body   "...saying a time is needed" 'triggerAt is required'
+    req -H "$AUTH" "$BASE/api/scheduler"
+    tasks="$(grep -o '"downloadId"' "$WORK/body" | wc -l | tr -d ' ')"
+    check "...and the refused requests made nothing: the list holds the one task" "it holds $tasks" test "$tasks" = 1
+
+    if [[ -n "$TASK_ID" ]]; then
+        req -X DELETE -H "$AUTH" "$BASE/api/scheduler/$TASK_ID"
+        expect_status "a task can be deleted" 200
+        req -H "$AUTH" "$BASE/api/scheduler"
+        check "...and it is gone from the list" "the list is $(head -c 200 "$WORK/body")" \
+              test "$(tr -d ' \r\n' < "$WORK/body")" = "[]"
+    fi
+    req -X DELETE -H "$AUTH" "$BASE/api/downloads/$DL_ID"
+    expect_status "the download that was added paused can be removed" 200
+    req -H "$AUTH" "$BASE/api/downloads"
+    check "...and the list of downloads is empty again" "the list is $(head -c 200 "$WORK/body")" \
+          test "$(tr -d ' \r\n' < "$WORK/body")" = "[]"
+fi
 
 # ── The log ───────────────────────────────────────────────────────────────────
 info "Daemon log"
