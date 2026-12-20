@@ -2,7 +2,8 @@
  * The three fields that say when a download starts: the time, the time zone whose clocks that time is read on, and how
  * often it repeats. The scheduler's form and the new-download dialog both ask for them and lay them out as they need,
  * so this is the three fields and nothing around them (a fragment, for the grid of its parent). `idPrefix` keeps the
- * ids of the two apart: both can be on the page at once.
+ * ids of the two apart: both can be on the page at once. The three wear the scheduler's look (SCHEDULER_LOOK), which is
+ * the app's own for a field.
  *
  * The zone matters twice. It says what the time typed is (02:00 in Nairobi is not 02:00 in New York), and for a repeat of
  * whole days it is the clock the daemon keeps to when the clocks change (model/tasks.js, service/Recurrence). The zone
@@ -14,7 +15,7 @@ import { REPEAT_CHOICES, followsClock } from "../../model/tasks";
 import { browserZone, formatWhen, isKnownZone, resolveLocal, wallClock, zoneChoices } from "../../model/zones";
 import { fieldEdge } from "../Shared/fieldEdge";
 
-/* How the fields look where they are used: the scheduler's own, unless the parent passes its own (the dialog's differ). */
+/* How the fields look: a label above, the field with the edge that fieldEdge gives it, and a line of hint below. */
 export const SCHEDULER_LOOK = {
   label: { fontSize: 10, color: "var(--text-dim)", letterSpacing: 1, display: "block", marginBottom: 6 },
   field: (bad) => ({
@@ -26,7 +27,8 @@ export const SCHEDULER_LOOK = {
 
 /* when: the text of the datetime-local input. zone: a zone name. repeat: seconds, as the text of the select. onChange
  * gets what changed: { when }, { zone } or { repeat }. now: the clock, for the earliest time the picker offers. */
-export default function ScheduleFields({ idPrefix, when, zone, repeat, onChange, problem = null, busy = false, now = Date.now, look = SCHEDULER_LOOK }) {
+export default function ScheduleFields({ idPrefix, when, zone, repeat, onChange, problem = null, busy = false, now = Date.now }) {
+  const look = SCHEDULER_LOOK;
   const here = useMemo(() => browserZone(), []);
   const others = useMemo(() => zoneChoices(here).filter((name) => name !== here), [here]);
   const time = resolveLocal(when, zone);

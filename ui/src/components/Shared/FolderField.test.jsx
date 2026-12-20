@@ -204,6 +204,25 @@ describe("a folder field in the desktop app", () => {
     expect(pick).not.toHaveBeenCalled();
   });
 
+  test("can be shown and not changed, with no Browse, for a download that is in the list", async () => {
+    const pick = withDialog("/x");
+    const onChange = jest.fn();
+    render(<Harness readOnly onChange={onChange} />);
+    expect(field()).toHaveAttribute("readonly");
+    expect(field()).toHaveValue("~/Downloads");
+    expect(screen.queryByRole("button")).not.toBeInTheDocument();
+
+    await userEvent.setup().type(field(), "more");
+    expect(field()).toHaveValue("~/Downloads");
+    expect(onChange).not.toHaveBeenCalled();
+    expect(pick).not.toHaveBeenCalled();
+  });
+
+  test("is not read-only unless it is told to be", () => {
+    render(<Harness />);
+    expect(field()).not.toHaveAttribute("readonly");
+  });
+
   test("still works after the shell was there at first and then went away", async () => {
     withDialog("/a");
     const { rerender } = render(<Harness />);

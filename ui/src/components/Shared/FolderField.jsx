@@ -5,14 +5,16 @@
  * typing; a dialog that was given up leaves the field as it was.
  *
  * what: what the folder is for, which names the button for a screen reader ("Browse for the folder to save to").
- * busy: the form is sending, so Browse is not offered a second job. */
+ * busy: the form is sending, so Browse is not offered a second job.
+ * readOnly: the folder can be read and not changed (a download that is in the list has its folder), so there is no
+ * Browse either. */
 import React, { useEffect, useRef, useState } from "react";
 import { canPickFolder, pickFolder } from "../../api/shell";
 import { fieldEdge } from "./fieldEdge";
 
 export default function FolderField({
   id, value, onChange, what = "the folder", invalid = false, describedBy, placeholder,
-  busy = false, inputStyle, style,
+  busy = false, readOnly = false, inputStyle, style,
 }) {
   const [asking, setAsking] = useState(false);
   const open = useRef(false); /* a dialog is open: a click that comes while it is cannot open a second */
@@ -41,6 +43,7 @@ export default function FolderField({
         id={id}
         value={value}
         onChange={(e) => onChange(e.target.value)}
+        readOnly={readOnly}
         spellCheck={false}
         placeholder={placeholder}
         aria-invalid={invalid}
@@ -50,7 +53,7 @@ export default function FolderField({
           color: "var(--text-strong)", fontSize: 12, fontFamily: "inherit", boxSizing: "border-box", ...inputStyle,
         }}
       />
-      {canPickFolder() && (
+      {canPickFolder() && !readOnly && (
         <button
           type="button"
           onClick={browse}

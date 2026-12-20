@@ -273,26 +273,13 @@ describe("where the look of a fault goes", () => {
 });
 
 describe("the look", () => {
-  test("is the scheduler's own unless the parent passes another", () => {
+  test("is the scheduler's: small labels above, monospace fields", () => {
     render(<Harness />);
     expect(screen.getByText("START AT")).toHaveStyle({ fontSize: "10px", letterSpacing: "1px" });
     expect(zoneField()).toHaveStyle({ fontFamily: "monospace", fontSize: "12px" });
   });
 
-  test("is the parent's when it passes one, for labels, selects and hints alike", () => {
-    const look = {
-      label: { fontSize: 13, display: "block" },
-      field: (bad) => ({ width: "100%", fontSize: 14, border: bad ? "2px solid red" : "1px solid grey" }),
-      hint: (bad) => ({ fontSize: 8, color: bad ? "red" : "grey" }),
-    };
-    render(<Harness look={look} start={{ when: "2026-11-05T14:00", zone: "Africa/Nairobi" }} showProblems />);
-    expect(screen.getByText("START AT")).toHaveStyle({ fontSize: "13px" });
-    expect(screen.getByText("TIME ZONE")).toHaveStyle({ fontSize: "13px" });
-    expect(zoneField()).toHaveStyle({ fontSize: "14px" });
-    expect(screen.getByText("Choose a time in the future.")).toHaveStyle({ fontSize: "8px", color: "red" });
-  });
-
-  test("the scheduler's own marks a field that is wrong with an edge that shows without colour", () => {
+  test("marks a field that is wrong by its edge, which is the one fieldEdge gives a fault", () => {
     expect(SCHEDULER_LOOK.field(true).border).not.toBe(SCHEDULER_LOOK.field(false).border);
   });
 

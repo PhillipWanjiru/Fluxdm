@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { Provider } from "react-redux";
 import { makeStore } from "../../store";
 import { received } from "../../store/downloadsSlice";
+import { scheduleChanged } from "../../store/scheduleSlice";
 import SchedulerView, { REFRESH_MS } from "./SchedulerView";
 import ScheduleForm from "./ScheduleForm";
 import { createTask, deleteTask, getTasks } from "../../api/scheduler";
@@ -189,6 +190,47 @@ describe("the list of tasks", () => {
 
     expect(getTasks).toHaveBeenCalledTimes(2);
     expect(cards()[0]).toHaveTextContent("FINISHED");
+  });
+
+  test("is read again at once when something else changes the schedule, and the ten seconds start over", async () => {
+    withFakeTimers();
+    const { store } = await setup({ tasks: [] });
+    expect(getTasks).toHaveBeenCalledTimes(1);
+
+    await tick(REFRESH_MS - 1000); /* nearly a turn of the timer has gone by */
+    getTasks.mockResolvedValue([task({ id: 7, downloadId: 2 })]);
+    await act(async () => {
+      store.dispatch(scheduleChanged()); /* the new-download dialog made a task */
+      for (let i = 0; i < 20; i++) await Promise.resolve();
+    });
+    expect(getTasks).toHaveBeenCalledTimes(2);
+    expect(cards().map((c) => c.dataset.testid)).toEqual(["task-7"]);
+
+    await tick(2000); /* the turn that was due is not taken: the timer started again with the read */
+    expect(getTasks).toHaveBeenCalledTimes(2);
+    await tick(REFRESH_MS - 2000);
+    expect(getTasks).toHaveBeenCalledTimes(3);
+  });
+
+  test("an answer that was on its way when the schedule changed does not replace the newer one", async () => {
+    let late;
+    getTasks.mockReturnValueOnce(new Promise((resolve) => { late = resolve; }));
+    const store = makeStore();
+    store.dispatch(received(downloads()));
+    render(
+      <Provider store={store}>
+        <SchedulerView />
+      </Provider>
+    );
+    getTasks.mockResolvedValue([task({ id: 8 })]);
+    await act(async () => {
+      store.dispatch(scheduleChanged());
+      for (let i = 0; i < 20; i++) await Promise.resolve();
+    });
+    expect(cards().map((c) => c.dataset.testid)).toEqual(["task-8"]);
+
+    await act(async () => late([])); /* the first read, which began before, answers last */
+    expect(cards().map((c) => c.dataset.testid)).toEqual(["task-8"]);
   });
 
   test("says when the schedule cannot be read, and recovers when it can", async () => {

@@ -28,6 +28,21 @@ describe("api/downloads", () => {
     expect(created).toMatchObject({ id: 9, state: State.QUEUED, name: "a.zip" });
   });
 
+  test("start asks for the download to be added paused when told to, and only then", async () => {
+    const daemon = installFakeDaemon(client, { "POST /downloads": ({ body }) => ({ data: daemonDownload({ ...body, id: 9, status: 2 }) }) });
+    const request = { url: "https://example.com/a.zip", filePath: "~/Downloads/a.zip", segments: 4 };
+
+    const paused = await start(request, { paused: true });
+    expect(daemon.calls[0]).toMatchObject({ method: "POST", path: "/downloads", query: { paused: true } });
+    expect(daemon.calls[0].body).toEqual(request); /* what is asked for is the same, and says nothing of pausing */
+    expect(paused.state).toBe(State.PAUSED);
+
+    await start(request);
+    await start(request, {});
+    await start(request, { paused: false });
+    expect(daemon.calls.slice(1).map((call) => call.query)).toEqual([{}, {}, {}]);
+  });
+
   test("start shows the daemon's own words when it refuses", async () => {
     installFakeDaemon(client, { "POST /downloads": () => ({ status: 409, data: { error: "another download is already using /home/u/a.zip" } }) });
     await expect(start({ url: "https://example.com/a.zip", filePath: "/home/u/a.zip" })).rejects.toMatchObject({

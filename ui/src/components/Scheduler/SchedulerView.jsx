@@ -2,8 +2,10 @@
  * The daemon's scheduled tasks: make one, see what is waiting and what has run, delete one.
  *
  * The daemon looks at its tasks every ten seconds, and a task that has run switches itself off or moves on to its
- * next time, so the list is read again at that rhythm while this view is open. The names come from the list of
- * downloads the live feed keeps in the store; a task whose download was removed says so and can be deleted. */
+ * next time, so the list is read again at that rhythm while this view is open. It is also read at once when something
+ * else changes the schedule (the new-download dialog makes a task for the download it adds: store/scheduleSlice). The
+ * names come from the list of downloads the live feed keeps in the store; a task whose download was removed says so and
+ * can be deleted. */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSelector } from "react-redux";
 import { createTask, deleteTask, getTasks } from "../../api/scheduler";
@@ -12,6 +14,7 @@ import ScheduleForm from "./ScheduleForm";
 import TaskCard from "./TaskCard";
 import { SCHEDULABLE_STATES, sortTasks } from "../../model/tasks";
 import { selectAllDownloads } from "../../store/downloadsSlice";
+import { selectScheduleRevision } from "../../store/scheduleSlice";
 
 export const REFRESH_MS = 10000;
 
@@ -19,6 +22,7 @@ const alertBox = { marginBottom: 12, padding: "8px 10px", background: "var(--red
 
 export default function SchedulerView() {
   const downloads = useSelector(selectAllDownloads);
+  const revision = useSelector(selectScheduleRevision);
   const [tasks, setTasks] = useState(null); /* null until the first answer */
   const [loadError, setLoadError] = useState("");
   const [problem, setProblem] = useState(""); /* why the last delete failed */
@@ -44,6 +48,8 @@ export default function SchedulerView() {
     );
   }, []);
 
+  /* Read now, and every REFRESH_MS from now: when the schedule is changed elsewhere the timer starts again, so that the
+   * read that follows is not followed at once by one that was already due. */
   useEffect(() => {
     read();
     const timer = setInterval(read, REFRESH_MS);
@@ -51,7 +57,7 @@ export default function SchedulerView() {
       clearInterval(timer);
       newest.current += 1;
     };
-  }, [read]);
+  }, [read, revision]);
 
   const byId = useMemo(() => new Map(downloads.map((d) => [d.id, d])), [downloads]);
   const candidates = useMemo(() => downloads.filter((d) => SCHEDULABLE_STATES.includes(d.state)), [downloads]);

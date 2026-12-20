@@ -120,6 +120,21 @@ describe("ToggleGroup", () => {
     expect(submit).not.toHaveBeenCalled();
   });
 
+  test("is described by the text it is told of, which a screen reader reads with the name", () => {
+    render(
+      <div>
+        <ToggleGroup label="Theme" choices={THEMES} value="dark" onChange={() => {}} describedBy="why" />
+        <p id="why">Dark rests the eyes at night.</p>
+      </div>
+    );
+    expect(screen.getByRole("group", { name: "Theme" })).toHaveAccessibleDescription("Dark rests the eyes at night.");
+  });
+
+  test("has no description unless it is told of one", () => {
+    render(<ToggleGroup label="Theme" choices={THEMES} value="dark" onChange={() => {}} />);
+    expect(screen.getByRole("group", { name: "Theme" })).not.toHaveAttribute("aria-describedby");
+  });
+
   test("takes a style for the group, such as the space under it", () => {
     render(<ToggleGroup label="Segments" choices={[4]} value={4} onChange={() => {}} style={{ marginBottom: 20 }} />);
     expect(screen.getByRole("group", { name: "Segments" })).toHaveStyle({ marginBottom: "20px", display: "flex" });

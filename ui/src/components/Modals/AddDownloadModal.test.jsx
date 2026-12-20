@@ -3,18 +3,22 @@ import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Provider } from "react-redux";
 import { makeStore } from "../../store";
-import { initialSettings } from "../../store/settingsSlice";
+import { initialSettings, update } from "../../store/settingsSlice";
 import { categoriesLoaded, readStarted } from "../../store/categoriesSlice";
 import { selectAllDownloads } from "../../store/downloadsSlice";
 import AddDownloadModal from "./AddDownloadModal";
+import ScheduleForm from "../Scheduler/ScheduleForm";
 import { start } from "../../api/downloads";
+import { createTask } from "../../api/scheduler";
 import { ApiError } from "../../api/errors";
 import { categoryFromDaemon } from "../../model/categories";
-import { fromDaemon } from "../../model/downloads";
+import { State, fromDaemon } from "../../model/downloads";
 import { SEGMENT_CHOICES } from "../../model/destination";
+import { browserZone, resolveLocal, wallClock } from "../../model/zones";
 import { daemonCategories, daemonCategory, daemonDownload } from "../../testing/fixtures";
 
 jest.mock("../../api/downloads");
+jest.mock("../../api/scheduler");
 
 /* The store has been told what the daemon answered to GET /api/categories. */
 const load = (store, raw) => {
@@ -48,6 +52,7 @@ const startButton = () => screen.getByRole("button", { name: /start download/i }
 
 beforeEach(() => {
   start.mockReset();
+  createTask.mockReset();
 });
 afterEach(() => {
   delete window.fluxdm; /* the desktop shell's dialog, where a test gives the page one */
@@ -98,6 +103,14 @@ describe("the new-download dialog", () => {
     expect(start).toHaveBeenCalledWith(expect.objectContaining({ url: "https://example.com/a.zip", filePath: "~/Downloads/a.zip" }));
   });
 
+  test("says nothing is wrong until it has been tried: an empty form is not scolded for being empty", () => {
+    setup();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(url()).toHaveAttribute("aria-invalid", "false");
+    expect(dir()).toHaveAttribute("aria-invalid", "false");
+    expect(name()).toHaveAttribute("aria-invalid", "false");
+  });
+
   test("says what is wrong instead of sending a request the daemon would refuse", async () => {
     const { user, onClose } = setup();
     await user.click(startButton());
@@ -132,6 +145,18 @@ describe("the new-download dialog", () => {
     await user.click(startButton());
     expect(start).toHaveBeenLastCalledWith(expect.objectContaining({ filePath: "~/Downloads/b.zip" }));
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  test("what is wrong with the form now is said before what the daemon refused last", async () => {
+    start.mockRejectedValueOnce(new ApiError("another download is already using /home/u/Downloads/a.zip", { kind: "conflict", status: 409 }));
+    const { user } = setup();
+    await user.type(url(), "https://example.com/a.zip");
+    await user.click(startButton());
+    expect(await screen.findByRole("alert")).toHaveTextContent("another download is already using");
+
+    await user.clear(name()); /* changing the name does not take the refusal away, so both are there to be said */
+    expect(screen.getByRole("alert")).toHaveTextContent("Name the file.");
+    expect(screen.getByRole("alert")).not.toHaveTextContent("another download is already using");
   });
 
   test("cannot be started twice while the daemon is answering", async () => {
@@ -503,5 +528,486 @@ describe("choosing the folder in the system's dialog", () => {
     expect(browse()).toHaveFocus();
     await user.tab();
     expect(name()).toHaveFocus();
+  });
+});
+
+describe("when the download starts", () => {
+  /* The clock stands at noon UTC on 5 November 2026. */
+  const NOW = Date.UTC(2026, 10, 5, 12, 0, 0);
+  /* A time after NOW on the clocks of any zone, whichever this computer is set to: noon on the 8th is at latest at
+   * midnight at the start of the 9th in UTC, and no clock is more than 14 hours ahead of it. */
+  const LATER = "2026-11-08T12:00";
+  /* A zone that is not this computer's, whichever computer this is. */
+  const away = browserZone() === "Asia/Tokyo" ? "Europe/Paris" : "Asia/Tokyo";
+  const at = (text, zone = browserZone()) => resolveLocal(text, zone).secs;
+  const A = "https://example.com/a.zip";
+
+  let clock;
+  beforeEach(() => {
+    clock = jest.spyOn(Date, "now").mockReturnValue(NOW);
+  });
+  afterEach(() => {
+    clock.mockRestore();
+  });
+
+  /* What the daemon answers to a download added paused. */
+  const added = (over) => fromDaemon(daemonDownload({ id: 12, status: 2, url: A, filePath: "~/Downloads/a.zip", speedBps: 0, ...over }));
+  const way = (user, label) => user.click(screen.getByRole("button", { name: label }));
+  const whenField = () => screen.getByLabelText("START AT");
+  const zoneField = () => screen.getByLabelText("TIME ZONE");
+  const repeatField = () => screen.getByLabelText("REPEAT");
+  const typeWhen = (text) => fireEvent.change(whenField(), { target: { value: text } });
+  const scheduleButton = () => screen.getByRole("button", { name: "ADD AND SCHEDULE" });
+  const ways = () => screen.getByRole("group", { name: "When to start" });
+
+  /* The dialog with the address typed and "At a set time" chosen, and the time if there is one. */
+  async function later({ when = LATER, ...options } = {}) {
+    const dialog = setup({}, options);
+    await dialog.user.type(url(), A);
+    await way(dialog.user, "At a set time");
+    if (when) typeWhen(when);
+    return dialog;
+  }
+
+  describe("now, paused, or at a set time", () => {
+    test("is now unless it is asked otherwise, and there is nothing more to fill in for that", () => {
+      setup();
+      expect(within(ways()).getAllByRole("button").map((button) => button.textContent)).toEqual(["Now", "Paused", "At a set time"]);
+      expect(screen.getByRole("button", { name: "Now" })).toHaveAttribute("aria-pressed", "true");
+      expect(screen.getByRole("button", { name: "Paused" })).toHaveAttribute("aria-pressed", "false");
+      expect(ways()).toHaveAccessibleDescription("");
+      expect(screen.queryByLabelText("START AT")).not.toBeInTheDocument();
+      expect(startButton()).toBeInTheDocument();
+    });
+
+    test("now is the same request it always was: no second argument, nothing scheduled", async () => {
+      start.mockResolvedValue(added({ status: 1 }));
+      const { store, user } = setup();
+      await user.type(url(), A);
+      await user.click(startButton());
+      expect(start).toHaveBeenCalledWith({ url: A, filePath: "~/Downloads/a.zip", segments: 8 });
+      expect(start.mock.calls[0]).toHaveLength(1);
+      expect(createTask).not.toHaveBeenCalled();
+      expect(store.getState().schedule.revision).toBe(0);
+    });
+  });
+
+  describe("paused", () => {
+    test("is added to the list without starting, and nothing is scheduled", async () => {
+      start.mockResolvedValue(added());
+      const { store, onClose, user } = setup();
+      await user.type(url(), A);
+      await way(user, "Paused");
+      expect(screen.getByRole("button", { name: "Paused" })).toHaveAttribute("aria-pressed", "true");
+      expect(ways()).toHaveAccessibleDescription("It is added to the list and waits there until you resume it.");
+      expect(screen.queryByRole("button", { name: /start download/i })).not.toBeInTheDocument();
+      expect(screen.queryByLabelText("START AT")).not.toBeInTheDocument();
+
+      await user.click(screen.getByRole("button", { name: "ADD PAUSED" }));
+
+      expect(start).toHaveBeenCalledWith({ url: A, filePath: "~/Downloads/a.zip", segments: 8 }, { paused: true });
+      expect(createTask).not.toHaveBeenCalled();
+      expect(selectAllDownloads(store.getState()).map((d) => [d.id, d.state])).toEqual([[12, State.PAUSED]]);
+      expect(store.getState().schedule.revision).toBe(0);
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
+
+    test("says what it is doing while the daemon answers, and is checked like any other", async () => {
+      let finish;
+      start.mockReturnValue(new Promise((resolve) => (finish = resolve)));
+      const { onClose, user } = setup();
+      await way(user, "Paused");
+      await user.click(screen.getByRole("button", { name: "ADD PAUSED" }));
+      expect(screen.getByRole("alert")).toHaveTextContent("Enter the address to download.");
+      expect(start).not.toHaveBeenCalled();
+
+      await user.type(url(), A);
+      await user.click(screen.getByRole("button", { name: "ADD PAUSED" }));
+      expect(screen.getByRole("button", { name: "ADDING…" })).toBeDisabled();
+      await act(async () => finish(added()));
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
+
+    test("when the daemon refuses, says why and can be tried again", async () => {
+      start.mockRejectedValueOnce(new ApiError("another download is already using /home/u/Downloads/a.zip", { kind: "conflict", status: 409 }));
+      const { onClose, user } = setup();
+      await user.type(url(), A);
+      await way(user, "Paused");
+      await user.click(screen.getByRole("button", { name: "ADD PAUSED" }));
+      expect(await screen.findByRole("alert")).toHaveTextContent("another download is already using");
+      expect(screen.getByRole("button", { name: "ADD PAUSED" })).toBeEnabled();
+      expect(onClose).not.toHaveBeenCalled();
+    });
+
+    test("the refusal of the daemon goes when the way is changed", async () => {
+      start.mockRejectedValueOnce(new ApiError("another download is already using /home/u/Downloads/a.zip", { kind: "conflict", status: 409 }));
+      const { user } = setup();
+      await user.type(url(), A);
+      await way(user, "Paused");
+      await user.click(screen.getByRole("button", { name: "ADD PAUSED" }));
+      await screen.findByRole("alert");
+      await way(user, "Now");
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    });
+  });
+
+  describe("at a set time", () => {
+    test("asks for the time, the zone and the repeat, in this computer's zone to begin with", async () => {
+      const { user } = setup();
+      await way(user, "At a set time");
+      expect(ways()).toHaveAccessibleDescription("It is added paused, and a schedule starts it at the time below.");
+      expect(whenField()).toHaveValue("");
+      expect(whenField()).toHaveAttribute("min", wallClock(NOW, browserZone()));
+      expect(zoneField()).toHaveValue(browserZone());
+      expect(repeatField()).toHaveValue("0");
+      expect(scheduleButton()).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /start download/i })).not.toBeInTheDocument();
+    });
+
+    test("starts on the zone this computer is set to, whichever that is", async () => {
+      /* A computer set to UTC, as the one these tests run on may be, cannot tell UTC from its own zone, so it is made to
+       * say it is in Nairobi. */
+      const real = Intl.DateTimeFormat.prototype.resolvedOptions;
+      const nairobi = jest.spyOn(Intl.DateTimeFormat.prototype, "resolvedOptions").mockImplementation(function resolvedOptions() {
+        return { ...real.call(this), timeZone: "Africa/Nairobi" };
+      });
+      try {
+        const { user } = setup();
+        await way(user, "At a set time");
+        expect(zoneField()).toHaveValue("Africa/Nairobi");
+      } finally {
+        nairobi.mockRestore();
+      }
+    });
+
+    test("says nothing about the time until it has been tried", async () => {
+      const { user } = setup();
+      await user.type(url(), A);
+      await way(user, "At a set time"); /* no time yet, which a try would refuse */
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(whenField()).toHaveAttribute("aria-invalid", "false");
+      expect(whenField()).toHaveAccessibleDescription("");
+
+      typeWhen("2026-11-04T12:00"); /* a day ago, which a try would refuse too */
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(whenField()).toHaveAttribute("aria-invalid", "false");
+    });
+
+    test("its fields have ids of their own: the Scheduler's form can be on the page behind the dialog", async () => {
+      render(
+        <Provider store={makeStore({ settings: initialSettings })}>
+          <ScheduleForm candidates={[{ id: 2, name: "paused.iso", state: "paused" }]} onCreate={jest.fn()} />
+          <AddDownloadModal onClose={jest.fn()} />
+        </Provider>
+      );
+      await userEvent.setup().click(screen.getByRole("button", { name: "At a set time" }));
+      for (const label of ["START AT", "TIME ZONE", "REPEAT"]) expect(screen.getAllByLabelText(label)).toHaveLength(2);
+    });
+
+    test("its fields go when another way is chosen, and are as they were when it is chosen again", async () => {
+      const { user } = setup();
+      await way(user, "At a set time");
+      typeWhen(LATER);
+      await user.selectOptions(zoneField(), away);
+      await user.selectOptions(repeatField(), "Every day");
+
+      await way(user, "Now");
+      expect(screen.queryByLabelText("START AT")).not.toBeInTheDocument();
+      await way(user, "At a set time");
+      expect(whenField()).toHaveValue(LATER);
+      expect(zoneField()).toHaveValue(away);
+      expect(repeatField()).toHaveValue("86400");
+    });
+
+    test("adds it paused, makes the task for the download that was added, tells the Scheduler, and closes", async () => {
+      start.mockResolvedValue(added());
+      createTask.mockResolvedValue({ id: 3 });
+      const { store, onClose, user } = await later();
+      await user.click(scheduleButton());
+
+      expect(start).toHaveBeenCalledWith({ url: A, filePath: "~/Downloads/a.zip", segments: 8 }, { paused: true });
+      expect(createTask).toHaveBeenCalledWith({ downloadId: 12, triggerAt: at(LATER), repeatSecs: 0, zone: browserZone() });
+      expect(start.mock.invocationCallOrder[0]).toBeLessThan(createTask.mock.invocationCallOrder[0]);
+      expect(selectAllDownloads(store.getState()).map((d) => d.id)).toEqual([12]);
+      expect(store.getState().schedule.revision).toBe(1);
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
+
+    test("sends the zone and the repeat that were chosen, and the time as that zone's clocks read it", async () => {
+      start.mockResolvedValue(added());
+      createTask.mockResolvedValue({ id: 3 });
+      const { user } = await later();
+      await user.selectOptions(zoneField(), away);
+      await user.selectOptions(repeatField(), "Every week");
+      await user.click(scheduleButton());
+
+      expect(createTask).toHaveBeenCalledWith({ downloadId: 12, triggerAt: at(LATER, away), repeatSecs: 604800, zone: away });
+    });
+
+    test("says what the time is here when it is read in another zone, as the scheduler does", async () => {
+      await later();
+      await userEvent.setup().selectOptions(zoneField(), away);
+      expect(whenField()).toHaveAccessibleDescription(/^That is .* here\.$/);
+    });
+
+    test("says what is wrong with the time before it adds anything, and keeps saying it as the time changes", async () => {
+      const { onClose, user } = await later({ when: "" });
+      await user.click(scheduleButton());
+      expect(screen.getByRole("alert")).toHaveTextContent("Choose when to start it.");
+      expect(whenField()).toHaveAttribute("aria-invalid", "true");
+      expect(whenField()).toHaveAccessibleDescription("Choose when to start it.");
+
+      typeWhen("2026-11-04T12:00"); /* a day before, on every clock */
+      expect(screen.getByRole("alert")).toHaveTextContent("Choose a time in the future.");
+
+      await user.selectOptions(zoneField(), "America/New_York");
+      typeWhen("2027-03-14T02:30"); /* the clocks there go from 02:00 to 03:00 */
+      expect(screen.getByRole("alert")).toHaveTextContent("That time does not exist in America/New_York: the clocks skip it.");
+      expect(whenField()).toHaveAccessibleDescription("That time does not exist in America/New_York: the clocks skip it.");
+
+      typeWhen(LATER);
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(whenField()).toHaveAttribute("aria-invalid", "false");
+
+      expect(start).not.toHaveBeenCalled();
+      expect(createTask).not.toHaveBeenCalled();
+      expect(onClose).not.toHaveBeenCalled();
+    });
+
+    test("takes the first of a time the clocks read twice, and says so", async () => {
+      start.mockResolvedValue(added());
+      createTask.mockResolvedValue({ id: 3 });
+      const { user } = await later({ when: "" });
+      await user.selectOptions(zoneField(), "America/New_York");
+      typeWhen("2027-11-07T01:30"); /* 05:30 UTC, and again at 06:30 UTC */
+      expect(whenField()).toHaveAccessibleDescription(/comes twice that day/);
+      await user.click(scheduleButton());
+      expect(createTask).toHaveBeenCalledWith({ downloadId: 12, triggerAt: Date.UTC(2027, 10, 7, 5, 30) / 1000, repeatSecs: 0, zone: "America/New_York" });
+    });
+
+    test("says what is wrong with the download before what is wrong with the time", async () => {
+      const { user } = setup();
+      await way(user, "At a set time");
+      await user.click(scheduleButton());
+      expect(screen.getByRole("alert")).toHaveTextContent("Enter the address to download.");
+      expect(whenField()).toHaveAttribute("aria-invalid", "false");
+
+      await user.type(url(), A);
+      expect(screen.getByRole("alert")).toHaveTextContent("Choose when to start it.");
+    });
+
+    test("does not send a time that was ahead when it was typed and is not any more", async () => {
+      const { user } = await later();
+      clock.mockReturnValue(Date.UTC(2026, 10, 9, 12, 0, 0)); /* the dialog was left open for days */
+      await user.click(scheduleButton());
+      expect(screen.getByRole("alert")).toHaveTextContent("Choose a time in the future.");
+      expect(start).not.toHaveBeenCalled();
+    });
+
+    test("when the daemon refuses the download, nothing is scheduled and it can be sent again", async () => {
+      start.mockRejectedValueOnce(new ApiError("another download is already using /home/u/Downloads/a.zip", { kind: "conflict", status: 409 }));
+      const { onClose, user } = await later();
+      await user.click(scheduleButton());
+
+      expect(await screen.findByRole("alert")).toHaveTextContent("another download is already using");
+      expect(createTask).not.toHaveBeenCalled();
+      expect(screen.queryByRole("status")).not.toBeInTheDocument(); /* nothing was added, so there is nothing to say of it */
+      expect(url()).not.toHaveAttribute("readonly");
+      expect(onClose).not.toHaveBeenCalled();
+
+      start.mockResolvedValue(added());
+      createTask.mockResolvedValue({ id: 3 });
+      await rename(user, "b.zip");
+      await user.click(scheduleButton());
+      expect(start).toHaveBeenCalledTimes(2);
+      expect(start).toHaveBeenLastCalledWith({ url: A, filePath: "~/Downloads/b.zip", segments: 8 }, { paused: true });
+      expect(createTask).toHaveBeenCalledTimes(1);
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
+
+    test("is one piece of work: neither Close nor Escape ends the dialog between adding and scheduling", async () => {
+      let added12;
+      let scheduled;
+      start.mockReturnValue(new Promise((resolve) => (added12 = resolve)));
+      createTask.mockReturnValue(new Promise((resolve) => (scheduled = resolve)));
+      const { onClose, user } = await later();
+      await user.click(scheduleButton());
+
+      expect(screen.getByRole("button", { name: "SCHEDULING…" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Close" })).toBeDisabled();
+      for (const field of [whenField(), zoneField(), repeatField()]) expect(field).toBeDisabled(); /* what is sent is not changed under it */
+      await user.keyboard("{Escape}");
+      expect(onClose).not.toHaveBeenCalled();
+
+      await act(async () => added12(added())); /* it is in the list; its task is being made */
+      expect(createTask).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole("button", { name: "SCHEDULING…" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Close" })).toBeDisabled();
+      expect(screen.queryByRole("status")).not.toBeInTheDocument(); /* nothing has gone wrong yet */
+      await user.keyboard("{Escape}");
+      expect(onClose).not.toHaveBeenCalled();
+
+      await act(async () => scheduled({ id: 3 }));
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
+
+    test("a second send while it is being made does not add it twice, nor make two tasks", async () => {
+      let finish;
+      start.mockReturnValue(new Promise((resolve) => (finish = resolve)));
+      createTask.mockResolvedValue({ id: 3 });
+      const { onClose, user } = await later();
+      await user.click(scheduleButton());
+      fireEvent.submit(url()); /* what a script, or a browser that does not honour a disabled button, would do */
+      expect(start).toHaveBeenCalledTimes(1);
+
+      await act(async () => finish(added()));
+      fireEvent.submit(url());
+      expect(start).toHaveBeenCalledTimes(1);
+      expect(createTask).toHaveBeenCalledTimes(1);
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
+
+    test("keeps the focus inside the dialog, round the new fields too", async () => {
+      const { user } = setup();
+      await way(user, "At a set time");
+      repeatField().focus();
+      await user.tab();
+      expect(screen.getByRole("button", { name: "CANCEL" })).toHaveFocus();
+      await user.tab();
+      expect(scheduleButton()).toHaveFocus();
+      await user.tab();
+      expect(screen.getByRole("button", { name: "Close" })).toHaveFocus(); /* round to the first */
+    });
+  });
+
+  describe("at a set time, when the daemon refuses the schedule after the download was added", () => {
+    const refusal = "zone is not a time zone this daemon knows: Mars/Olympus_Mons";
+
+    /* The dialog at the refusal: the download is in the list, and the task was turned away. */
+    async function refused() {
+      start.mockResolvedValue(added());
+      createTask.mockRejectedValueOnce(new ApiError(refusal, { kind: "bad_request", status: 400 }));
+      const dialog = await later();
+      await dialog.user.click(scheduleButton());
+      await screen.findByRole("alert");
+      return dialog;
+    }
+
+    test("the download is in the list, and the dialog says so, says why, and stays open", async () => {
+      const { store, onClose } = await refused();
+      expect(screen.getByRole("alert")).toHaveTextContent(refusal);
+      expect(screen.getByRole("status")).toHaveTextContent("The download is in the list, paused, and has no schedule yet.");
+      expect(ways()).toHaveAccessibleDescription(""); /* "It is added paused, and a schedule starts it…" is no longer true */
+      expect(selectAllDownloads(store.getState()).map((d) => [d.id, d.state])).toEqual([[12, State.PAUSED]]);
+      expect(store.getState().schedule.revision).toBe(0); /* nothing was made, so the Scheduler has nothing to read */
+      expect(onClose).not.toHaveBeenCalled();
+    });
+
+    test("holds the download's own fields still, and offers no folder dialog", async () => {
+      window.fluxdm = { pickFolder: jest.fn() };
+      start.mockResolvedValue(added());
+      createTask.mockRejectedValueOnce(new ApiError(refusal, { kind: "bad_request", status: 400 }));
+      const { user } = setup();
+      await user.type(url(), A);
+      await way(user, "At a set time");
+      typeWhen(LATER);
+      expect(screen.getByRole("button", { name: "Browse for the folder to save to" })).toBeInTheDocument();
+      await user.click(scheduleButton());
+      await screen.findByRole("alert");
+
+      expect(url()).toHaveAttribute("readonly");
+      expect(dir()).toHaveAttribute("readonly");
+      expect(name()).toHaveAttribute("readonly");
+      expect(screen.queryByRole("button", { name: /browse/i })).not.toBeInTheDocument();
+      for (const group of [screen.getByRole("group", { name: "Segments" }), ways()]) {
+        for (const button of within(group).getAllByRole("button")) expect(button).toBeDisabled();
+      }
+      await user.type(url(), "x");
+      expect(url()).toHaveValue(A);
+    });
+
+    test("leaves the schedule's own fields to be changed", async () => {
+      const { user } = await refused();
+      expect(whenField()).toBeEnabled();
+      expect(zoneField()).toBeEnabled();
+      expect(repeatField()).toBeEnabled();
+      await user.selectOptions(zoneField(), away);
+      expect(zoneField()).toHaveValue(away);
+    });
+
+    test("says SCHEDULE for the button that remains, and LEAVE PAUSED for the other", async () => {
+      await refused();
+      expect(screen.getByRole("button", { name: "SCHEDULE" })).toBeEnabled();
+      expect(screen.getByRole("button", { name: "LEAVE PAUSED" })).toBeEnabled();
+      expect(screen.queryByRole("button", { name: "CANCEL" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "ADD AND SCHEDULE" })).not.toBeInTheDocument();
+    });
+
+    test("another try makes only the task: the download is not added again", async () => {
+      const { store, onClose, user } = await refused();
+      createTask.mockResolvedValue({ id: 5 });
+      typeWhen("2026-11-09T12:00");
+      await user.click(screen.getByRole("button", { name: "SCHEDULE" }));
+
+      expect(start).toHaveBeenCalledTimes(1);
+      expect(createTask).toHaveBeenCalledTimes(2);
+      expect(createTask).toHaveBeenLastCalledWith({ downloadId: 12, triggerAt: at("2026-11-09T12:00"), repeatSecs: 0, zone: browserZone() });
+      expect(selectAllDownloads(store.getState()).map((d) => d.id)).toEqual([12]);
+      expect(store.getState().schedule.revision).toBe(1);
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
+
+    test("another try does not look at the download again: it is in the list, and what it was added with is not changed", async () => {
+      const { store, onClose, user } = await refused();
+      createTask.mockResolvedValue({ id: 5 });
+      act(() => {
+        store.dispatch(update({ downloadDir: "" })); /* the folder offered is now one that a new download would be refused for */
+      });
+      expect(dir()).toHaveValue("");
+      await user.click(screen.getByRole("button", { name: "SCHEDULE" }));
+
+      expect(createTask).toHaveBeenCalledTimes(2);
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
+
+    test("another try with a time that is wrong is not sent", async () => {
+      const { user } = await refused();
+      typeWhen("");
+      await user.click(screen.getByRole("button", { name: "SCHEDULE" }));
+      expect(screen.getByRole("alert")).toHaveTextContent("Choose when to start it.");
+      expect(createTask).toHaveBeenCalledTimes(1);
+      expect(start).toHaveBeenCalledTimes(1);
+    });
+
+    test("the refusal goes as soon as the time is changed", async () => {
+      await refused();
+      typeWhen("2026-11-09T12:00");
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(screen.getByRole("status")).toBeInTheDocument(); /* the download is still in the list without a schedule */
+    });
+
+    test("can be refused again, and the download is still added once", async () => {
+      const { user, onClose } = await refused();
+      createTask.mockRejectedValueOnce(new ApiError("The daemon is not ready (is fluxdm-core running?).", { kind: "unavailable", status: 503 }));
+      await user.click(screen.getByRole("button", { name: "SCHEDULE" }));
+      expect(await screen.findByRole("alert")).toHaveTextContent("The daemon is not ready");
+      expect(start).toHaveBeenCalledTimes(1);
+      expect(createTask).toHaveBeenCalledTimes(2);
+      expect(onClose).not.toHaveBeenCalled();
+    });
+
+    test("leaving it paused closes the dialog and the download stays where it is", async () => {
+      const { store, onClose, user } = await refused();
+      await user.click(screen.getByRole("button", { name: "LEAVE PAUSED" }));
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(selectAllDownloads(store.getState()).map((d) => d.id)).toEqual([12]);
+    });
+
+    test("Close and Escape leave it paused too, once the daemon has answered", async () => {
+      const { onClose, user } = await refused();
+      expect(screen.getByRole("button", { name: "Close" })).toBeEnabled();
+      await user.keyboard("{Escape}");
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
   });
 });
