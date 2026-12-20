@@ -1,11 +1,11 @@
 /* FluxDM — electron/shell.js
- * The desktop shell: one window that shows the built page, and the one thing the page cannot do for itself, which is
- * to read the daemon's API token from the user's disk (SECURITY.md).
+ * The desktop shell: one window that shows the built page, and the two things the page cannot do for itself: read
+ * the daemon's API token from the user's disk, and show the system's dialog for choosing a folder (SECURITY.md).
  *
  * The page is web content and is treated as such. It runs in a sandbox with no Node. It is served from app://-/ with
  * a Content-Security-Policy instead of being opened from a file (a file page sends "Origin: null", which the daemon
  * refuses). It cannot navigate away, open windows or webviews, or be granted a permission, and only the page itself,
- * not a frame inside it, can ask for the token. The packaged app has no developer tools: its window is built without
+ * not a frame inside it, can ask for either. The packaged app has no developer tools: its window is built without
  * them, its menu has no entry for them, and a debugger asked for on the command line is refused (docs/AUDIT.md, H4).
  *
  * Electron is passed in, so that all of this can be run against a stand-in (shell.test.js); main.js passes the real
@@ -16,8 +16,10 @@ const { APP_ORIGIN, APP_SCHEME, DEV_ORIGIN } = require("./config");
 const { respond } = require("./appProtocol");
 const { menuTemplate } = require("./menu");
 const { debuggingFlags, isTrustedUrl } = require("./security");
+const { startingFolder } = require("./folders");
 
 const TOKEN_CHANNEL = "fluxdm:api-token";
+const FOLDER_CHANNEL = "fluxdm:pick-folder";
 
 function startShell({
   electron,
@@ -69,6 +71,34 @@ function startShell({
       return (await fs.promises.readFile(tokenFile, "utf8")).trim();
     } catch {
       return "";
+    }
+  });
+
+  /* The folder dialog. The page asks, the user chooses in the system's own dialog (which belongs to the window and
+   * cannot be drawn by the page), and the page is told the path that was chosen, or "" if the user gave up. What the
+   * page may pass is only where to open (folders.js); it cannot read the folder or learn anything else about the disk.
+   * Asked only by the page itself, as for the token, and one dialog at a time: a second request while one is open is
+   * answered "" and does not open another. */
+  let choosing = false;
+  ipcMain.handle(FOLDER_CHANNEL, async (event, start) => {
+    const frame = event.senderFrame;
+    if (!frame || frame.parent || !trusted(frame.url) || choosing) return "";
+    choosing = true;
+    try {
+      const options = {
+        title: "Choose a folder",
+        buttonLabel: "Choose",
+        defaultPath: await startingFolder(start, app.getPath("home")),
+        properties: ["openDirectory", "createDirectory"],
+      };
+      const parent = BrowserWindow.fromWebContents(event.sender);
+      const { canceled, filePaths } = parent ? await dialog.showOpenDialog(parent, options) : await dialog.showOpenDialog(options);
+      const [chosen] = filePaths;
+      return !canceled && typeof chosen === "string" ? chosen : "";
+    } catch {
+      return "";
+    } finally {
+      choosing = false;
     }
   });
 
@@ -142,4 +172,4 @@ function startShell({
   });
 }
 
-module.exports = { startShell, TOKEN_CHANNEL };
+module.exports = { startShell, TOKEN_CHANNEL, FOLDER_CHANNEL };

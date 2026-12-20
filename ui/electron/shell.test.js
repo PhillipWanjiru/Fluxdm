@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
-const { startShell, TOKEN_CHANNEL } = require("./shell");
+const { startShell, TOKEN_CHANNEL, FOLDER_CHANNEL } = require("./shell");
 const { menuTemplate } = require("./menu");
 const { contentSecurityPolicy } = require("./security");
 const { standIn } = require("./testing/standIn");
@@ -18,11 +18,13 @@ async function start(t, { dev = false, built = true, token = " s3cret\n", lock =
   if (built) fs.writeFileSync(path.join(buildDir, "index.html"), "<title>FluxDM</title>");
   const tokenFile = path.join(dir, "api-token");
   if (token !== null) fs.writeFileSync(tokenFile, token);
+  const home = path.join(dir, "home");
+  fs.mkdirSync(home);
 
-  const fake = standIn({ lock });
+  const fake = standIn({ lock, home });
   startShell({ electron: fake.electron, dev, buildDir, tokenFile, preload: "/app/preload.js", platform, argv });
   await settle();
-  return { ...fake, buildDir, tokenFile };
+  return { ...fake, buildDir, tokenFile, home };
 }
 
 /* An Electron navigation event, and whether the listener refused it. */
@@ -162,6 +164,127 @@ test("the token is not told to a frame inside the page, to a page that is not th
   assert.equal(await ask(fromPage("")), "");
   assert.equal(await ask({ senderFrame: null }), "");
   assert.equal(await ask({}), "");
+});
+
+/* The folder dialog, asked by the page in the first window. */
+const askFolder = ({ seen, windows }, start, frame = fromPage("app://-/index.html")) =>
+  seen.ipc.get(FOLDER_CHANNEL)({ ...frame, sender: windows[0].webContents }, start);
+
+test("the page can ask for the folder dialog, which opens on its window and answers with the folder chosen", async (t) => {
+  const shell = await start(t);
+  shell.seen.openDialog = async () => ({ canceled: false, filePaths: ["/data/Movies"] });
+  assert.equal(await askFolder(shell, "~"), "/data/Movies");
+  assert.equal(shell.seen.openDialogs.length, 1);
+  const [parent, options] = shell.seen.openDialogs[0];
+  assert.equal(parent, shell.windows[0]);
+  assert.equal(options.title, "Choose a folder");
+  assert.equal(options.buttonLabel, "Choose");
+  assert.deepEqual(options.properties, ["openDirectory", "createDirectory"]);
+});
+
+test("the dialog opens where the page said, or in the nearest folder above it that exists", async (t) => {
+  const shell = await start(t);
+  fs.mkdirSync(path.join(shell.home, "Videos"));
+  const opened = async (start) => {
+    shell.seen.openDialogs.length = 0;
+    await askFolder(shell, start);
+    return shell.seen.openDialogs[0][1].defaultPath;
+  };
+  assert.equal(await opened("~/Videos"), path.join(shell.home, "Videos"));
+  assert.equal(await opened("~/Videos/Movies/2026"), path.join(shell.home, "Videos"));
+  assert.equal(await opened("~/Music"), shell.home);
+  assert.equal(await opened("~"), shell.home);
+  assert.equal(await opened(path.join(shell.home, "Videos")), path.join(shell.home, "Videos"));
+});
+
+test("anything else the page sends opens the home folder", async (t) => {
+  const shell = await start(t);
+  for (const odd of [undefined, null, 42, {}, ["~"], "", "relative/path", "a\0b", "~someone/x", "x".repeat(5000)]) {
+    shell.seen.openDialogs.length = 0;
+    await askFolder(shell, odd);
+    assert.equal(shell.seen.openDialogs[0][1].defaultPath, shell.home, JSON.stringify(odd)?.slice(0, 40));
+  }
+});
+
+test("giving up is an empty answer, however the dialog says it", async (t) => {
+  const shell = await start(t);
+  shell.seen.openDialog = async () => ({ canceled: true, filePaths: ["/data/Movies"] });
+  assert.equal(await askFolder(shell, "~"), "");
+  shell.seen.openDialog = async () => ({ canceled: false, filePaths: [] });
+  assert.equal(await askFolder(shell, "~"), "");
+  shell.seen.openDialog = async () => ({ canceled: false });
+  assert.equal(await askFolder(shell, "~"), "");
+  shell.seen.openDialog = async () => ({ canceled: false, filePaths: [42] });
+  assert.equal(await askFolder(shell, "~"), "");
+});
+
+test("the folder chosen comes back as it is: a name may end with a space or a line break", async (t) => {
+  const shell = await start(t);
+  for (const chosen of ["/data/Movies ", "/data/Movies\n", "/data/Movies\t"]) {
+    shell.seen.openDialog = async () => ({ canceled: false, filePaths: [chosen] });
+    assert.equal(await askFolder(shell, "~"), chosen, JSON.stringify(chosen));
+  }
+});
+
+test("a dialog that fails is an empty answer, and the next request still works", async (t) => {
+  const shell = await start(t);
+  shell.seen.openDialog = async () => {
+    throw new Error("no display");
+  };
+  assert.equal(await askFolder(shell, "~"), "");
+  shell.seen.openDialog = async () => ({ canceled: false, filePaths: ["/data"] });
+  assert.equal(await askFolder(shell, "~"), "/data");
+});
+
+test("one dialog at a time: a second request while one is open is answered empty and opens nothing", async (t) => {
+  const shell = await start(t);
+  let choose;
+  let opened;
+  const isOpen = new Promise((resolve) => (opened = resolve));
+  shell.seen.openDialog = () =>
+    new Promise((resolve) => {
+      choose = resolve;
+      opened();
+    });
+  const first = askFolder(shell, "~");
+  assert.equal(await askFolder(shell, "~"), "", "asked at once, before the first dialog has even opened");
+  await isOpen;
+  assert.equal(await askFolder(shell, "~"), "", "asked while the first dialog is open");
+  assert.equal(shell.seen.openDialogs.length, 1);
+  choose({ canceled: false, filePaths: ["/data/First"] });
+  assert.equal(await first, "/data/First");
+  shell.seen.openDialog = async () => ({ canceled: false, filePaths: ["/data/Second"] });
+  assert.equal(await askFolder(shell, "~"), "/data/Second", "and when it is closed, the next can open");
+  assert.equal(shell.seen.openDialogs.length, 2);
+});
+
+test("the folder dialog is not opened for a frame inside the page, for a page that is not the app's, or for nobody", async (t) => {
+  const shell = await start(t);
+  shell.seen.openDialog = async () => ({ canceled: false, filePaths: ["/data"] });
+  const ask = (frame) => shell.seen.ipc.get(FOLDER_CHANNEL)(frame, "~");
+  assert.equal(await ask(fromPage("app://-/index.html", { url: "app://-/index.html" })), "");
+  assert.equal(await ask(fromPage("https://example.com/")), "");
+  assert.equal(await ask(fromPage("http://localhost:3000/")), "");
+  assert.equal(await ask(fromPage("file:///tmp/evil.html")), "");
+  assert.equal(await ask(fromPage("")), "");
+  assert.equal(await ask({ senderFrame: null }), "");
+  assert.equal(await ask({}), "");
+  assert.equal(shell.seen.openDialogs.length, 0);
+});
+
+test("in development the development server's page may ask for the folder dialog, and no other local page", async (t) => {
+  const shell = await start(t, { dev: true, built: false });
+  shell.seen.openDialog = async () => ({ canceled: false, filePaths: ["/data"] });
+  assert.equal(await askFolder(shell, "~", fromPage("http://localhost:3000/")), "/data");
+  assert.equal(await askFolder(shell, "~", fromPage("http://localhost:3001/")), "");
+});
+
+test("with no window to belong to, the dialog is still shown", async (t) => {
+  const shell = await start(t);
+  shell.seen.openDialog = async () => ({ canceled: false, filePaths: ["/data"] });
+  const answer = await shell.seen.ipc.get(FOLDER_CHANNEL)({ ...fromPage("app://-/"), sender: {} }, "~");
+  assert.equal(answer, "/data");
+  assert.equal(shell.seen.openDialogs[0].length, 1);
 });
 
 test("in development the development server's page is told the token too", async (t) => {
