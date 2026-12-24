@@ -115,16 +115,17 @@ core's log for sanitizer reports and fails if it finds any. Sanitized binaries a
 
 ## How the daemon is tested
 
-`tests/run_daemon_tests.sh` needs only a JDK. It runs six suites:
+`tests/run_daemon_tests.sh` needs only a JDK. It runs seven suites:
 
 | Suite | What it covers |
 |---|---|
 | `ApiSecurityTest` | The local API's defences, driven through stand-in servlet and message objects: the private runtime directory and the core's socket path, the token file (created atomically with mode `0600`; group- or world-readable files, symlinks and files of other users refused), the Host / Origin / token verdicts and their order, the HTTP filter (preflights, what the `/ws` exemption allows and what it must not, fixed error bodies, rate-limited logging), and the token check in the STOMP `CONNECT` frame |
 | `QueueServiceTest` | Who may run: slots tracked by id, priority order, idempotent release, adoption |
 | `CoreIPCClientTest` | The wire protocol from the client's side: reply versus event matching, ordering, timeouts, reconnects, protocol abuse |
-| `DownloadServiceTest` | The download logic against a scripted fake core: validation, queueing, pause / resume / cancel, error handling, recovery after a core or daemon restart, the scheduler, the bandwidth service |
+| `DownloadServiceTest` | The download logic against a scripted fake core: validation, queueing, pause / resume / cancel, a download added paused (and removed without the core), error handling, recovery after a core or daemon restart, the scheduler, the bandwidth service |
+| `SchedulerTest` | The schedule: what a request may hold (a repeat of 60 seconds to 366 days, a zone `java.time` knows, a download that exists and is not complete), the next run of a repeat checked against a plain day-by-day count in every zone the JDK has around every clock change from 2025 to 2027 (187,668 cases) and on 20,000 random ones, the clock changes of ten zones written out in UTC from Python's `zoneinfo`, and the tick: a task whose download is gone ends, a task deleted while its download is resumed stays deleted, a repeat that a clock jump parked is pulled back |
 | `CategoryServiceTest` | The categories: what a name, a folder and an extension may be (names told apart as a person reads them, the limits, the joiners that stay), what is refused with a 400 and what with a 409, that a refused request changes nothing, and the six a first start makes, which `db/seeds/defaults.sql` lists too |
-| `DaemonE2ETest` | The same classes against the **real** `fluxdm-core` and a local HTTP server: queueing, pause / resume, cancel, checksums, `kill -9` of the core, a daemon restart that adopts the running core. About 40 s; skip with `--no-e2e`. |
+| `DaemonE2ETest` | The same classes against the **real** `fluxdm-core` and a local HTTP server: queueing, pause / resume, cancel, a download added paused (which touches neither the core nor the disk until it is resumed), checksums, `kill -9` of the core, a daemon restart that adopts the running core. About 40 s; skip with `--no-e2e`. |
 
 **How the daemon compiles without Spring.** `tests/java/stubs/` holds minimal stand-ins for the few
 Spring, Jakarta and SLF4J types the daemon's source mentions (annotations, `SimpMessagingTemplate`,
@@ -153,7 +154,12 @@ WebSocket that
 - on the WebSocket, `CONNECT` is refused without the token, and `SUBSCRIBE` and `SEND` are refused until a
   `CONNECT` with the token has succeeded, and accepted after it;
 - `~/.fluxdm` and the runtime directory have mode `0700`, the token file `0600`, the core's socket is inside
-  the runtime directory, and the token is not in the daemon's log.
+  the runtime directory, and the token is not in the daemon's log;
+- Spring binds what the pages send to the categories, the schedule and a paused add as the Java code expects, and
+  each refusal reaches the page as the status and the message it shows: a category made, changed and deleted, a name
+  or an extension that another has (a `409`), a task for a daily repeat in a time zone, a task for a download that is
+  not there (a `404`), a repeat under a minute or a zone the daemon does not know (a `400`, and no task made), and a
+  download added with `?paused=true`, which is answered as paused and is still paused a second later.
 
 ```bash
 make -C core && mvn -f daemon/pom.xml -DskipTests package      # once
@@ -170,6 +176,11 @@ with 23 deliberately broken variants (a skipped Host check, a wrong-token check 
 token file that is group-readable, a session that forgets it authenticated, ...), and had to fail on the
 matching check for every one of them. The stand-in is not part of the repository.
 
+The part of the last bullet that covers the schedule and the paused add was written later and run against such a
+stand-in too, with two faults put in (a server that ignores `?paused=` and one that takes a task for a download that
+is not there), and reported both. It has not run against the real daemon, which needs Maven: its first run is
+`--verify`, or CI.
+
 ## The desktop UI
 
 Four commands in `ui/`, all run by the `ui` job in CI. None needs Electron's binary, which CI does not download
@@ -178,8 +189,8 @@ Four commands in `ui/`, all run by the `ui` job in CI. None needs Electron's bin
 | Command | What it checks |
 |---|---|
 | `npm run lint` | ESLint over the sources, the tests, `electron/` and `public/`, with no warnings allowed |
-| `npm test -- --watchAll=false` | The Jest suites (jsdom, React Testing Library): 1231 tests in 59 suites |
-| `npm run test:electron` | The Electron shell's rules with `node --test`: 72 tests against a stand-in for Electron |
+| `npm test -- --watchAll=false` | The Jest suites (jsdom, React Testing Library): 1595 tests in 65 suites |
+| `npm run test:electron` | The Electron shell's rules with `node --test`: 92 tests against a stand-in for Electron |
 | `npm run build` | The production build, which treats lint warnings as errors (`CI=true`) |
 
 **What the Jest tests stand on.** The pure model (the daemon's JSON and statuses to UI state, validation,
@@ -187,6 +198,26 @@ formatting, the connection decisions); the store, including the live-sync algori
 feed with duplicated, late and missing events, reconnects and failed snapshots; and the components, queried the
 way a person uses them (roles, labels and text, not markup), with the API modules mocked wherever a component
 calls the daemon. Time is injected, or faked only where a test is about polling.
+
+**What the time-zone tests stand on.** The page works out which moment a time written for a time zone is
+(`model/zones.js`), and the tests do not take the code's word for it. A table of fourteen zones, worked out with
+Python's `zoneinfo`, gives for each time around a clock change whether it exists once, twice or not at all and, if it
+exists, its moment. A spread of times is read back through the zone's clock in every zone the browser lists, and
+the page's answer for the zone the computer is in is compared with the computer's own. The tests that depend on the
+computer's zone were also run, once, with it set to each of eighteen zones from UTC-12 (`Etc/GMT+12`) to UTC+14
+(`Pacific/Kiritimati`), among them `Asia/Kolkata`, `Pacific/Chatham`, `Pacific/Apia`, `Australia/Lord_Howe` and
+`Antarctica/Troll`. That is one run per zone, from `ui/`:
+
+```bash
+TZ=Pacific/Chatham CI=true npm test -- --watchAll=false \
+  src/components/Scheduler src/components/Modals/AddDownloadModal.test.jsx \
+  src/model/zones.test.js src/model/tasks.test.js src/api/scheduler.test.js
+```
+
+CI runs in UTC, which cannot tell a form that starts on UTC from one that starts on the computer's zone, nor a time
+shown on the computer's clock from one shown in UTC. So the tests of the form and of the dialog make the computer say
+it is in Nairobi, and the test of the task card reads which clock the card asked `formatWhen` for, instead of reading
+the time it printed.
 
 **What the colour tests read.** jsdom cannot resolve `var(--x)`, so a test cannot ask a component what colour it
 drew. Instead `styles/colours.test.js` reads the stylesheet and every source file. It parses `tokens.css` and
@@ -197,7 +228,9 @@ not defined or defined and not used, a colour made by adding digits to a name (w
 variable), a `color-scheme` set anywhere else, and an `outline` that hides the focus ring. Each scan has a test of
 its own pattern, so it is known to find what it looks for. `themeInit.test.js` runs `public/theme-init.js` and
 the app's own decision side by side for every kind of kept value, and `index.test.js` checks that the look is on the
-page before the first render.
+page before the first render. Where a test has to know whether a component asked for the look of a fault, it reads a
+style that jsdom does keep (the dashed edge that `DownloadItem.test.jsx` reads) or, as `ScheduleFields.test.jsx`
+does, puts in the place of the look one that says only whether a fault was asked for, in such a style.
 
 **What the Electron tests stand on.** `shell.js` takes Electron as an argument, so the tests hand it a stand-in
 that records what it is asked to do and then call the callbacks it registered, as Electron would: the window's
@@ -231,6 +264,12 @@ survivor, that rule has no test: write one. The first run reported four, and tho
   script, fetch, WebSocket, image, frame and font from elsewhere, an inline style, a `<style>` element, `<base>`,
   a form post, a plug-in, `eval`) are refused. That check is not in the repository. After upgrading Electron, run
   `npm run electron` once with the daemon up and look at the console.
+- *What jsdom cannot see.* jsdom does no layout, so a test cannot tell a dialog that can be scrolled to its end from one
+  that is cut off, and a test of a style says what the code asks for, not what a browser makes of it. The Scheduler's
+  form and the new-download dialog were driven in real Chromium against a stand-in daemon, in both looks, with the
+  computer set to Nairobi and the window at its usual size and at 800 by 560: 122 checks. In the small window the
+  dialog, 650 px tall, was cut off at its top and its bottom and could not be scrolled, which is how the fault in
+  `Shared/Modal` was found (`Modal.test.jsx` keeps its fix from being undone). That check is not in the repository.
 
 ## The mock origin server
 

@@ -149,7 +149,7 @@ Candidates found so far: a list to start from, not the audit.
   of extensions for each (`/api/categories`; a first start makes six), a download is filed by the extension of its
   file name, and the UI has a sidebar list with counts that narrows the downloads, a Categories tab in Settings, and
   a new-download dialog that offers the folder of the category its file name puts the download in. A category's
-  folder is typed until there is a folder picker.
+  folder is typed, or chosen with the Browse button of the desktop app (below).
 - Unused code. *Done, on `feat/shell-ui`:* `electron/tray.js`, three API wrappers that only the tests called
   (`getOne` and `setLimit` in `api/downloads.js`, `getStats` in `api/stats.js`), three shared components (`Button`,
   `Tooltip`, `ProgressBar`) and a stylesheet that nothing imported are removed. `CategoryList.jsx` stayed until the
@@ -171,8 +171,15 @@ Candidates found so far: a list to start from, not the audit.
 - When the daemon is lost the list kept showing the last state it reported (running, with speeds) and only the
   banner said the connection was gone. *Done, on `feat/shell-ui`:* the rows are marked stale.
 - Scheduling needs a paused or failed download; offer "add and start later" as one step. Repeating schedules use
-  a fixed number of seconds, so across a daylight-saving change they drift by an hour.
-- A folder picker for the destination (a narrow IPC next to `apiToken`, like it) instead of a typed path.
+  a fixed number of seconds, so across a daylight-saving change they drift by an hour. *Done, on
+  `feat/schedule-folders`:* the new-download dialog adds a download now, paused, or paused with a schedule
+  (`POST /api/downloads?paused=true`); a repeat of whole days keeps its clock time in the time zone chosen for it (the
+  daemon reads the zone with `java.time`, and the form offers the browser's list); any other repeat is still a count of
+  seconds.
+- A folder picker for the destination (a narrow IPC next to `apiToken`, like it) instead of a typed path. *Done, on
+  `feat/schedule-folders`:* `window.fluxdm.pickFolder(start)`, answered only to the app's own page, shows the system's
+  folder dialog, and the folder fields have a Browse button in the desktop app. In a browser there is no such
+  button and the folder is typed.
 - An end-to-end job: start the daemon the `daemon` job already builds and drive the built page in a browser, in
   place of the stand-ins the UI is tested against today.
 - The packaged app needs `chrome-sandbox` set up by hand on Ubuntu 24.04 and later ([README](../README.md#run-the-desktop-ui));
@@ -197,8 +204,9 @@ tested and merged on its own.
    connection reuse. *Done, on `feat/core-protocol`.*
 2. The shell and the UI, in three pull requests. The first is done, on `feat/shell-ui`: no developer tools, an
    error boundary, stale rows, accessibility, and the Appearance tab with a light theme. The second is done, on
-   `feat/categories`: the categories, in the daemon and in the sidebar, Settings and the new-download dialog. Then
-   a folder picker and schedules that survive a daylight-saving change.
+   `feat/categories`: the categories, in the daemon and in the sidebar, Settings and the new-download dialog. The
+   third is done, on `feat/schedule-folders`: a folder picker, and schedules that keep their clock time across a
+   daylight-saving change, with the paused add they needed.
 3. The daemon: production defaults, Flyway, heartbeats, limits, a check that the IPC constants match the core's.
 4. The extension: every browser, the real hand-off with the API token, the rules of VIDEO_CAPTURE section 11.
 5. Install: build scripts, an installer that keeps the database on upgrade, a `systemd --user` unit, a `.deb`, a
@@ -225,6 +233,6 @@ Stated plainly, so nobody has to find them the hard way.
 | Progress | Aggregate only; no per-segment breakdown over IPC, so the UI's segment bars show the overall progress in steps. |
 | API | One token for all clients, readable by every program that runs as you; keep the API on `127.0.0.1` ([SECURITY.md](../SECURITY.md#known-limitations)). |
 | Engine layer | A frozen prototype: not linked into the core and not shipped. BitTorrent is not part of 1.0. |
-| UI | Downloads go to a folder you type (no folder picker); scheduling needs a paused or failed download; the packaged app runs on Electron 29, which is out of support. |
+| UI | The Browse button for a folder is in the desktop app only (in a browser the folder is typed); the packaged app runs on Electron 29, which is out of support. |
 | Extension | A prototype. |
 | Video | None yet. Capture from the browser is designed ([VIDEO_CAPTURE.md](VIDEO_CAPTURE.md)) and not built; streams protected by DRM will not be captured. |

@@ -135,8 +135,12 @@ time to fix the problem before you disclose it.
   Content-Security-Policy that allows scripts, styles, images and fonts only from the app, connections only to the
   daemon (`http://127.0.0.1:7171` and `ws://127.0.0.1:7171`), and no frames, forms, plug-ins, `<base>`, inline code
   or `eval`. The window is sandboxed, has no Node integration and no webviews, cannot navigate or redirect away
-  from the app, cannot open windows and is granted no permission. The page's one power over your computer is
-  `window.fluxdm.apiToken()`, which reads the token file and answers only the app's own top-level page. The packaged
+  from the app, cannot open windows and is granted no permission. The page has two powers over your computer:
+  `window.fluxdm.apiToken()`, which reads the token file, and `window.fluxdm.pickFolder(start)`, which shows the
+  system's folder dialog and answers the path the user chose in it, or nothing. The dialog is the system's own, which
+  the page can neither draw nor click; the page says only where it should open (a folder written as the daemon reads
+  it, which the shell checks, or nothing), is not told whether that folder exists, and learns nothing else about the
+  disk. Both answer only the app's own top-level page, and one folder dialog is open at a time. The packaged
   app has no developer tools (no menu entry, shortcut or call opens them) and quits when it is started with a
   debugging switch (`--inspect*`, `--remote-debugging-*`); Node's own inspector and `NODE_OPTIONS` are closed by
   Electron's fuses, which the packaging has to set. The rules are in `ui/electron/security.js` and `ui/electron/shell.js`

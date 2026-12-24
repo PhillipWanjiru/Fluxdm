@@ -268,6 +268,12 @@ The milestone is met, with two notes: the API now needs the token (`curl -H "Aut
   passed.
 - Added since, with the categories (decision 4): a sixth suite, `CategoryServiceTest`, of 268 checks. It was checked
   to be able to fail: 132 deliberate breakages of `CategoryService`, one at a time, and each made a check fail.
+- Added since, with the schedule and the paused add (P3-13, P3-14, P3-16, P3-17), on `feat/schedule-folders`: a seventh
+  suite, `SchedulerTest` (171 checks), and sections in the download service's suite (now 329) and in the end-to-end
+  suite (now 184). The seven come to 1,486 checks. They were checked to be able to fail: 68 deliberate
+  breakages of the schedule, of which 65 made a check fail at once and 3 only after a check was added, and 24 of the
+  paused add and the removal, 21 at once and 3 after a check was added; five more of the schedule's cannot change an
+  answer (conditions that are checked again under the lock, and a default that the entity has already).
 - Reading the daemon for log statements that print a URL: none does, except through a core message, which phase 1
   now redacts.
 
@@ -314,6 +320,12 @@ The milestone is met, with two notes: the API now needs the token (`curl -H "Aut
 - `db/migrations/003_categories.sql` adds a `downloads.category_id` that nothing uses, because a download is not
   stored with a category. The first Flyway migration (P3-01) leaves it out. `db/seeds/defaults.sql` lists the same
   six categories as the service, and `CategoryServiceTest` compares the two.
+- Three columns were added to the entities on `feat/schedule-folders`, and the first Flyway migration (P3-01) has to
+  have them: `schedule_tasks.anchor_at` (when a repeating task was first due), `schedule_tasks.zone` (the time zone a
+  repeat of whole days is counted in) and `downloads.sent_to_core` (whether the core was ever sent the download). All
+  three may be null, because a row from before them is read as "due at its own time, in the daemon's zone" and "may
+  have been sent". `ddl-auto=update` is expected to add them to an existing database at the next start; that was not
+  run here (it needs Maven). `db/` is not changed: it is replaced by the migration.
 - The default log level is `DEBUG` for `com.fluxdm` (P3-04), and the default core path is
   `~/Desktop/fluxdm/core/fluxdm-core` (P3-05).
 - A URL with a password is stored as given, in a database under `~/.fluxdm`, which is private to the user
@@ -322,17 +334,20 @@ The milestone is met, with two notes: the API now needs the token (`curl -H "Aut
   runs the real core, which covers behaviour (P3-09).
 - The STOMP broker sends no heartbeats (ROADMAP).
 - Found in the daemon's code while the categories were being written, and not part of them. They come from reading
-  it: none has a test yet, and none was run against Spring and SQLite, which this sandbox cannot build.
+  it, and none was run against Spring and SQLite, which this sandbox cannot build. P3-13, P3-14, P3-16 and P3-17 are
+  fixed since, on `feat/schedule-folders`, each with tests; P3-15 and P3-18 are open and have none.
   - A schedule task has no end when its download is gone: `SchedulerService.tick` counts it as fired and sets a
-    repeating one again, for ever, with a warning each time (P3-13).
+    repeating one again, for ever, with a warning each time (P3-13). *Fixed:* the task ends, once, with a warning.
   - A download that was queued and then paused never reached the core, yet removing it asks the core, and is
-    refused with a 503 while the core is down (`DownloadService.cancel`, P3-14).
+    refused with a 503 while the core is down (`DownloadService.cancel`, P3-14). *Fixed:* a download records
+    whether the core was ever sent it (`sent_to_core`), and removing one that never was is the daemon's alone.
   - `removeLeftovers` goes by path. Only pending, running and paused downloads count as using a path, so a newer
     download can have taken the path of a failed one, and removing the failed one deletes the newer one's partial
     file when a `.fluxpart` checkpoint sits next to it (P3-15).
   - `tick` reads a task, resumes its download (which can wait for the core) and saves the task. A task that was
     deleted in between is saved again (P3-16), and a repeating task is set to run `repeatSecs` after the daemon's
-    clock, so a clock that jumped far ahead parks it until then (P3-17).
+    clock, so a clock that jumped far ahead parks it until then (P3-17). *Fixed:* the task is read again under a lock
+    before it is saved, and a repeating task is pulled back to its next run.
   - Removing a finished download does not tell the core, which keeps it for ten minutes. If SQLite hands the id of a
     removed download to the next one, which depends on the table Hibernate writes and was not checked, a reconnect
     in those ten minutes could mark a new, paused download done (`reconcile`, P3-18).
@@ -400,7 +415,7 @@ Phase 5" (P5-04), and is now a choice of Dark, Light or Match system (fixed on `
 
 **Found and left.** Electron and the toolchain (P5-01, P5-02) and the inline styles (P5-06) are open still. The rest
 was open when the audit was written and is fixed since, on `feat/shell-ui` and, for the categories, on
-`feat/categories`.
+`feat/categories` and, for scheduling and the folder dialog, on `feat/schedule-folders`.
 
 - Electron 29 is out of support, and so is the toolchain that builds the UI (`react-scripts`) (P5-01, P5-02).
 - There was no React error boundary: an exception while rendering, from whatever cause, blanked the window and
@@ -419,11 +434,38 @@ was open when the audit was written and is fixed since, on `feat/shell-ui` and, 
   7,423,826 that the daemon refuses: 7,423,785 are code points that Java 21's Unicode tables (15.0) have no meaning
   for, which the interface leaves to the daemon because a browser's tables may be newer than the JDK's, and 41 are
   separators that the interface splits a list of extensions at. That comparison was a throw-away and is not in the
-  repository; the limits on length have unit tests only. There is no folder picker yet, so a category's folder is
-  typed (P5-09). Checked: lint with no warnings, 1231 Jest tests in 59 suites, and 289 deliberate breakages of the new
+  repository; the limits on length have unit tests only. A category's folder is typed or chosen in the app (P5-09,
+  below). Checked: lint with no warnings, 1231 Jest tests in 59 suites, and 289 deliberate breakages of the new
   interface code, one at a time, each of which made a test fail in the end. Seven were not noticed at first and each
   got a test; three could not change what the code does (two were dropped and, in the third, the code that could not
   matter was removed).
+- Scheduling, a download added paused, and a folder dialog (P5-09, with P3-13, P3-14, P3-16 and P3-17 above), on
+  `feat/schedule-folders`. A repeat of whole days is counted on the wall clock of a time zone, so "every day at 02:00"
+  stays at 02:00 when the clocks change instead of moving by an hour; any other repeat is a count of seconds, as before.
+  The daemon reads the zone with `java.time`; the form offers the browser's own list, with this computer's zone first,
+  says what a time is here when the zone is another, and says when a clock time comes twice that day or not at all. The
+  page works the zone out itself (`model/zones.js`), and that was run against Python's `zoneinfo` over 348,887 probes
+  with no difference; the comparison was a throw-away and is not in the repository, but the tests carry a table worked
+  out with `zoneinfo` (fourteen zones, every kind of clock change). The tests that depend on the computer's own zone
+  were also run with it set to each of eighteen zones, from UTC-12 to UTC+14 ([TESTING.md](TESTING.md) says how). The
+  new-download dialog has a start choice, Now, Paused or At a set time: the first sends the request as it always did,
+  the second adds the download to the list without starting it (`POST /api/downloads?paused=true`), and the third adds
+  it paused and makes the schedule. If the schedule is refused, the download is already in the list, paused: the dialog
+  says so and offers the schedule again, not a second download. The folder fields have a Browse button in the desktop
+  app: the preload exposes a second function, `window.fluxdm.pickFolder(start)`, which shows the system's folder dialog
+  and answers the path that was chosen and nothing else ([SECURITY.md](../SECURITY.md)). Checked: lint with no warnings,
+  1595 Jest tests in 65 suites, 92 shell tests, 1,486 daemon checks in seven suites, and 464 deliberate breakages of the
+  new code, one at a time, in the daemon, the shell and the interface. 50 were not noticed at first and each got a test;
+  16 could not change what the code does, and are listed with the reason in the breakage lists, which are not in the
+  repository. The Scheduler and the new-download dialog were also driven in real Chromium against a stand-in daemon, in
+  both looks and with the computer set to Nairobi: 122 checks, none failed, and not in the repository either. That found
+  that a dialog taller than the window was cut off at its top and its bottom, with nothing to scroll to, because
+  `Shared/Modal` centred its box from the overlay; the new dialog, about 650 px tall at "At a set time", made it easy to
+  meet. The box centres itself now and the overlay scrolls, and 13 deliberate breakages of that layout were all noticed.
+  *Not checked:* the folder dialog in a real Electron (CI downloads no binary, and the shell's tests use a stand-in);
+  `?paused=` and the smoke test's new section against the real daemon, which needs Maven (the first run is `--verify`,
+  and CI); and a time-zone name that is newer than the daemon's JDK, which the daemon refuses with a 400 and the page
+  shows.
 - Styling lives in long inline `style` props (P5-06). That stays open, but the colours are no longer in them: each is a
   name in `tokens.css` with a value for each look, and a test fails for a colour typed anywhere else.
 - Also listed in the ROADMAP's audit candidates, and fixed: the default menu with Developer Tools (the packaged app
@@ -431,7 +473,7 @@ was open when the audit was written and is fixed since, on `feat/shell-ui` and, 
   modal with a focus trap and a focus return (P5-07), and stale rows when the daemon is lost (P5-12).
 
 **Left to do in this phase.** The items above that are open; an end-to-end job that starts the built daemon and
-drives the built page; a folder picker; a packaged build with an icon.
+drives the built page; a packaged build with an icon.
 
 ## Phase 6: the browser extension
 
@@ -670,11 +712,11 @@ two, L a week or more.
 | P3-10 | Blocker | M | open | Not checked in the sandbox: the Spring wiring; keep CI's `daemon` job required |
 | P3-11 | Blocker | M | open | The daemon does not start on boot (phase 7's unit) |
 | P3-12 | Polish | S | open | What the daemon answers to SockJS's credentialed `GET /ws/info` from the development server's origin (`http://localhost:3000`) is unchecked; only the built app's `app://-` was run by hand (ROADMAP) |
-| P3-13 | Polish | S | open | A schedule task has no end when its download is gone: it counts as fired, and a repeating one is set again for ever (`SchedulerService.tick`) |
-| P3-14 | Polish | S | open | Removing a download that was queued and paused, and so never reached the core, asks the core and is refused with a 503 while it is down (`DownloadService.cancel`) |
+| P3-13 | Polish | S | fixed (`feat/schedule-folders`) | A schedule task has no end when its download is gone: it counts as fired, and a repeating one is set again for ever (`SchedulerService.tick`) |
+| P3-14 | Polish | S | fixed (`feat/schedule-folders`) | Removing a download that was queued and paused, and so never reached the core, asks the core and is refused with a 503 while it is down (`DownloadService.cancel`) |
 | P3-15 | Polish | S | open | `removeLeftovers` goes by path: removing a failed download can delete the partial file of a newer one that took its path |
-| P3-16 | Polish | S | open | A task deleted while `tick` is resuming its download is saved again afterwards |
-| P3-17 | Polish | S | open | A repeating task is set `repeatSecs` after the daemon's clock, so a clock that jumped far ahead parks it until then |
+| P3-16 | Polish | S | fixed (`feat/schedule-folders`) | A task deleted while `tick` is resuming its download is saved again afterwards |
+| P3-17 | Polish | S | fixed (`feat/schedule-folders`) | A repeating task is set `repeatSecs` after the daemon's clock, so a clock that jumped far ahead parks it until then |
 | P3-18 | Polish | S | open | Removing a finished download does not tell the core, which keeps it ten minutes; `reconcile` could mark a new download with the same id done, if SQLite hands the id out again (not checked) |
 | P4-01 | 1.0 | L | open | The whole capture build order (ROADMAP 3, 4, 5) and its measurements |
 | P5-01 | Blocker | L | open | Electron 29 is out of support; recharts 2 is deprecated (move to 3) |
@@ -685,7 +727,7 @@ two, L a week or more.
 | P5-06 | Polish | M | open | Styles are inline in the JSX (the colours are not any more: each is a named token, and a test keeps it so) |
 | P5-07 | Polish | M | fixed (`feat/shell-ui`) | Contrast of dim text, shared modal, focus return (ROADMAP); the edges of fields, the focus ring and motion came with it |
 | P5-08 | 1.0 | S | fixed (`feat/shell-ui`) | The packaged menu has Developer Tools (ROADMAP); decided: none at all |
-| P5-09 | Polish | M | open | No folder picker; scheduling needs a paused or failed download, and a repeating schedule drifts by an hour across a daylight-saving change (ROADMAP) |
+| P5-09 | Polish | M | fixed (`feat/schedule-folders`) | No folder picker; scheduling needs a paused or failed download, and a repeating schedule drifts by an hour across a daylight-saving change (ROADMAP) |
 | P5-10 | 1.0 | M | open | No packaged build, icon or `chrome-sandbox` setup |
 | P5-11 | 1.0 | M | open | No end-to-end job: the daemon and the built page together |
 | P5-12 | Polish | S | fixed (`feat/shell-ui`) | When the daemon is lost, the rows keep showing the last state it reported and only the banner says the connection is gone: mark them stale (ROADMAP) |

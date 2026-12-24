@@ -87,6 +87,22 @@ contain incompatible changes; they are listed under **Changed** or **Removed** a
   category. The sidebar lists the categories with a count each and narrows the downloads to the one chosen; Settings
   has a Categories tab to add, change and delete them; and the new-download dialog offers the folder of the category
   the file name is in. `CategoryServiceTest` is a new suite of 268 checks.
+- **A repeat of whole days keeps its clock time across a change of summer time.** "Every day at 02:00" ran at 01:00
+  or 03:00 for half the year, because the next run was set a fixed number of seconds after the last. The next run is
+  now worked out from the first run, on the wall clock of the task's time zone (`zone` in `POST /api/scheduler`: a name
+  `java.time` knows, read only for a repeat of whole days). A time the clocks jump over runs later by the length of the
+  jump, and a time they read twice runs at the first. Any other repeat is a count of seconds from the first run. The
+  Scheduler's form and the new-download dialog have a time zone field (this computer's first), say what a time is here
+  when the zone is another, and say when a time comes twice that day or not at all. `SchedulerTest` is a new suite of
+  171 checks.
+- **A download can be added paused** (`POST /api/downloads?paused=true`). It is in the list, takes no slot, and
+  starts when it is resumed, by hand or by a schedule; it can be added while the core is away. The new-download
+  dialog has a start choice, Now, Paused or At a set time (which adds it paused and schedules it), so "add and start
+  later" is one step. If the schedule is refused, the download stays in the list, paused, and the dialog offers the
+  schedule again, not a second download.
+- **A folder dialog in the desktop app.** The folder fields (a new download's, a category's, the default) have a
+  Browse button that opens the system's dialog at the folder written there, or at the nearest one above it that
+  exists. The preload exposes a second function for it, `window.fluxdm.pickFolder(start)`.
 
 ### Changed
 
@@ -106,8 +122,12 @@ contain incompatible changes; they are listed under **Changed** or **Removed** a
 - **BREAKING:** the packaged desktop app serves its page as `app://-/` from the Electron main process instead of
   opening `build/index.html` from `file://`, whose requests carry `Origin: null` and are refused by the daemon.
   Run `npm run build` in `ui/` before `npm run electron`; without a build the app now says so.
-- **BREAKING:** the preload script exposes `window.fluxdm.apiToken()` only. The generic `send` and `receive`
-  channels are gone; nothing used them.
+- **BREAKING:** the preload script exposes `window.fluxdm.apiToken()` and `window.fluxdm.pickFolder()` only. The
+  generic `send` and `receive` channels are gone; nothing used them.
+- **BREAKING, for anyone who calls `POST /api/scheduler` by hand:** a request is a `downloadId`, a `triggerAt`, a
+  `repeatSecs` and a `zone`, and nothing else in it is used (it used to be the whole stored task: `id`, `enabled` and
+  the run times were taken as sent). A repeat is 0 or 60 seconds to 366 days, and anything else is a `400`; a task
+  for a download that is not there is a `404`, and one for a complete download a `409`.
 - `npm run electron:dev` sets `NODE_ENV=development` for Electron. It used to load the production build while it
   waited for the dev server; now it shows the dev server, and ends it when the window closes.
 - The segment counts in Settings and in the new-download dialog are one component (`ToggleGroup`), a named group of
@@ -134,6 +154,23 @@ contain incompatible changes; they are listed under **Changed** or **Removed** a
 
 ### Fixed
 
+- **A schedule task could outlive its download, come back after it was deleted, or be parked by the clock.** A task
+  whose download was gone counted as having run and, if it repeated, was set again for ever; a task deleted while its
+  download was being resumed was saved again; and a repeating task was left waiting for a time worked out when the
+  clock was ahead, so a clock that jumped far forward and was put right parked it until then. The first ends the
+  task, the second reads it again under a lock before saving it, the third pulls it back to its next run (P3-13,
+  P3-16, P3-17).
+- **Removing a paused download that never reached the core was refused with a `503` while the core was away.** The
+  daemon now records whether the core was ever sent a download (`sent_to_core`), and removes one that never was without
+  asking (P3-14).
+- **The time field of a schedule was left open while the schedule was being sent**, when the time zone and the repeat
+  were locked: it could be changed under a request that had already been made. It is locked with them, in the
+  Scheduler's form and in the new-download dialog.
+- **A dialog taller than the window could not be scrolled to its top or its bottom.** `Shared/Modal` centred its box
+  from the overlay, which puts as much of a tall box above the window as below it and leaves nothing to scroll to. The
+  new-download dialog at "At a set time" is about 650 px tall, and in a window 560 px high it lost its title and its
+  buttons. The overlay scrolls now and the box centres itself with auto margins, so a dialog that fits is where it was
+  and one that does not starts at the top and can be scrolled to its end; a window narrower than a dialog shrinks it.
 - **A file whose name ends in `.constructor` or `.__proto__` was given a function or an object as its type.** The type
   was looked up in a plain object, which answers for what every object has; a server chooses the name of the file
   it sends. The icon survived by luck. The lookup is a `Map` now, and `FileIcon`'s own table, which drew an empty icon

@@ -332,7 +332,7 @@ UTF-8 character boundaries when they exceed the fixed 124-byte field.
 | `QueueService` | Bounded concurrency (`fluxdm.max-concurrent-downloads`). Pure bookkeeping: it never starts anything and holds no lock while the caller talks to the core. |
 | `CoreIPCClient` | The persistent Unix-socket client: frame codec, reply matching, event dispatch. |
 | `IPCBridgeService` | Finds, adopts or spawns the core, supervises it, shuts it down. |
-| `SchedulerService` | Resumes a download at a `triggerAt` time, optionally repeating. |
+| `SchedulerService` | Resumes a download at a `triggerAt` time, optionally repeating. A repeat of whole days is counted on the wall clock of the task's time zone, and from the first run, never from the moment of looking (`Recurrence`, which has no dependencies); any other repeat is a count of seconds. |
 | `BandwidthService` | The daemon-wide speed limit. |
 | `CategoryService` | The categories: a name, a default folder and the extensions that put a file in one. It keeps the list and says what a category may hold (4.6); it does not sort downloads. |
 
@@ -348,6 +348,7 @@ sequenceDiagram
 
     C->>D: POST /api/downloads
     D->>D: validate, insert row (PENDING)
+    Note over D: with ?paused=true: insert it as PAUSED and stop here.<br/>No slot, no line, nothing sent to the core.<br/>A resume later sends the START.
     D->>Q: submit(id, priority)
     Q-->>D: ADMITTED (or QUEUED)
     D->>I: START(id, url, path, segments, limit, checksum)
@@ -432,13 +433,15 @@ flowchart LR
     subgraph Shell["Electron main process"]
         APP["app://-/ <br/> serves ui/build, with the CSP"]
         TOK["apiToken()<br/>reads ~/.fluxdm/api-token"]
+        DLG["pickFolder()<br/>the system's folder dialog"]
     end
     subgraph Page["Page (sandboxed renderer)"]
         UI["React UI"]
     end
     D["Daemon<br/>127.0.0.1:7171"]
     APP -- "index.html, script, styles" --> UI
-    UI -- "the only IPC" --> TOK
+    UI -- "IPC" --> TOK
+    UI -- "IPC" --> DLG
     UI -- "REST + STOMP over SockJS<br/>Origin: app://-, Bearer token" --> D
 ```
 
@@ -446,8 +449,8 @@ flowchart LR
 
 | Folder | Holds |
 |---|---|
-| `src/api/` | One module per daemon resource (`downloads`, `scheduler`, `categories`, `stats` for health, `live` for the STOMP feed). `client.js` adds the token (read once, and again after a `401`); `errors.js` turns every failure into an `ApiError` with a `kind` and a message that is fit to show. |
-| `src/model/` | Pure functions, tested without React: the daemon's JSON and statuses (0 to 4) to the states the UI shows, validation of a destination, a URL, a schedule and a category, which category a file name is in, formatting, the decision tree behind the connection banner and the sidebar indicator, and the choices of look and what each comes to. |
+| `src/api/` | One module per daemon resource (`downloads`, `scheduler`, `categories`, `stats` for health, `live` for the STOMP feed), and `shell`, which wraps the preload's folder dialog and answers "" where there is none (a browser). `client.js` adds the token (read once, and again after a `401`); `errors.js` turns every failure into an `ApiError` with a `kind` and a message that is fit to show. |
+| `src/model/` | Pure functions, tested without React: the daemon's JSON and statuses (0 to 4) to the states the UI shows, validation of a destination, a URL, a schedule and a category, what a time written for a time zone comes to (`zones.js`: which moment, or none, or two), which category a file name is in, formatting, the decision tree behind the connection banner and the sidebar indicator, and the choices of look and what each comes to. |
 | `src/store/` | Redux Toolkit slices (downloads, settings, bandwidth, connection, categories), `liveSync.js`, and `themeSync.js`, which keeps the page's look in step with the setting. |
 | `src/hooks/` | `useLiveSync`, `useBandwidthSync`, `useCategorySync`, `useSettings`, `useSpeedHistory`. |
 | `src/components/` | The three views (Downloads, Scheduler, Settings), the sidebar and the dialogs, and `Shared/`: the modal both dialogs stand on, the error boundary, the toggle group and the table of tones. |
@@ -491,9 +494,13 @@ it is tested against a stand-in (`npm run test:electron`). The page is treated a
 - **The window is confined.** Sandboxed, no Node integration, context isolation and web security on, no
   webviews. It cannot navigate or redirect away from the app, cannot open windows, and is granted no permission.
   Only one instance runs, and a missing build is a message that says what to run.
-- **The preload exposes one function.** `window.fluxdm.apiToken()` asks the main process for the contents of the
-  token file, and the main process answers only the app's own top-level page (not a frame in it, not another
-  address).
+- **The preload exposes two functions.** `window.fluxdm.apiToken()` asks the main process for the contents of the
+  token file. `window.fluxdm.pickFolder(start)` asks it to show the system's folder dialog and answers the path the
+  user chose, or "" if they gave up. The main process answers only the app's own top-level page (not a frame in it,
+  not another address), and opens one folder dialog at a time. The page says only where the dialog should open: a
+  folder written the way the daemon reads it, or nothing; `folders.js` opens it in the nearest folder above that
+  exists, and at home for anything else. The page is not told whether a folder exists, and learns nothing about the
+  disk but what the user chooses.
 - **It has no developer tools.** `devTools` is off in the window's preferences unless this is a development run
   (`npm run electron:dev`), so no menu entry, shortcut or call opens them, and they are closed again if they open
   anyway. The packaged app sets a menu of its own (`menu.js`: quit, edit, zoom, full screen and window roles; the
@@ -524,8 +531,9 @@ focus ring, a bar on its track) under WCAG 2.1 AA in either look.
 **Focus and motion.** `:focus-visible` draws a ring in the `--focus` colour. Both dialogs stand on `Shared/Modal`: it
 is drawn at the end of `<body>`, everything else in `<body>` is made inert and hidden from screen readers while it is
 open (counted, so a dialog over a dialog keeps the page shut until the last is gone), the focus goes in, wraps and
-returns to what had it, and Escape is answered in one place. Animations and transitions end for whoever has asked the
-system for reduced motion.
+returns to what had it, and Escape is answered in one place. The overlay scrolls, and the box centres itself with auto
+margins, so a dialog that does not fit the window starts at its top and can be scrolled to its end. Animations and
+transitions end for whoever has asked the system for reduced motion.
 
 **A broken view.** Each view has an error boundary, and one surrounds the app (`Root.jsx`). A component that throws
 while rendering is replaced by an alert that names the view and shows the message, with Try again and Reload window;
