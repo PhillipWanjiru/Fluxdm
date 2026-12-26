@@ -9,6 +9,9 @@
  * - Escape closes the top dialog and only that one, and not while it is busy: a request is on its way, and its answer
  *   is to be seen before the dialog goes. One listener on the document answers Escape and Tab for all of them.
  * - A click outside the box does nothing. What a dialog asks is not given up by a stray click.
+ * - A box that is taller than the window is not cut off: the overlay scrolls to the rest of it. The overlay does not
+ *   centre the box, the box does, with auto margins, which give way when there is no room (centring it from the overlay
+ *   cuts the top and the bottom off equally, and the top cannot be scrolled to). A box wider than the window shrinks.
  *
  * `role` is "dialog", or "alertdialog" for a question that must be answered. `labelledBy` and `describedBy` are the ids
  * of the elements inside that name and describe it. The box is sized by `width`, `radius` and `padding`. */
@@ -154,7 +157,7 @@ export default function Modal({ role = "dialog", labelledBy, describedBy, onClos
 
   if (!host) return null;
   return createPortal(
-    <div style={{ position: "fixed", inset: 0, background: "var(--scrim)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 100 }}>
+    <div style={{ position: "fixed", inset: 0, background: "var(--scrim)", display: "flex", overflowY: "auto", padding: 16, boxSizing: "border-box", zIndex: 100 }}>
       <div
         ref={box}
         role={role}
@@ -162,7 +165,10 @@ export default function Modal({ role = "dialog", labelledBy, describedBy, onClos
         aria-labelledby={labelledBy}
         aria-describedby={describedBy}
         tabIndex={-1}
-        style={{ background: "var(--bg-dialog)", border: "1px solid var(--border)", borderRadius: radius, padding, width, fontFamily: "monospace", outline: "none" }}
+        style={{
+          background: "var(--bg-dialog)", border: "1px solid var(--border)", borderRadius: radius, padding, width,
+          maxWidth: `calc(100% - ${padding * 2 + 2}px)`, margin: "auto", fontFamily: "monospace", outline: "none",
+        }}
       >
         {children}
       </div>

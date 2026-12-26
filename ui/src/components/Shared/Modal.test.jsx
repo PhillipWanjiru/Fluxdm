@@ -97,6 +97,37 @@ describe("where it is drawn", () => {
   });
 });
 
+/* jsdom does no layout, so these look at what makes a browser lay the dialog out as it should: a box taller than the window
+ * has to be reachable, top and bottom. The result itself was looked at in Chromium, in a window 560 px high. */
+describe("a dialog that does not fit the window", () => {
+  const overlayOf = () => screen.getByRole("dialog").parentElement;
+
+  test("is scrolled through, not cut off: the overlay scrolls", () => {
+    render(<Dialog />);
+    expect(overlayOf()).toHaveStyle({ position: "fixed", display: "flex", overflowY: "auto" });
+  });
+
+  test("is centred by its own margins, which give way when there is no room, and not by the overlay, which cuts the top off", () => {
+    render(<Dialog />);
+    expect(screen.getByRole("dialog")).toHaveStyle({ margin: "auto" });
+    expect(overlayOf().style.alignItems).toBe("");
+    expect(overlayOf().style.justifyContent).toBe("");
+  });
+
+  test("keeps a gap between its box and the edge of the window", () => {
+    render(<Dialog />);
+    expect(overlayOf()).toHaveStyle({ padding: "16px" });
+  });
+
+  test.each([
+    [520, 28, "calc(100% - 58px)"],
+    [380, 24, "calc(100% - 50px)"],
+  ])("is no wider than the window leaves room for: width %i with padding %i shrinks to %s", (width, padding, limit) => {
+    render(<Dialog width={width} padding={padding} />);
+    expect(screen.getByRole("dialog").style.maxWidth).toBe(limit);
+  });
+});
+
 describe("the rest of the page", () => {
   test("is inert and hidden from screen readers while the dialog is open, and free again when it closes", () => {
     const { container, unmount } = render(<Dialog />);
